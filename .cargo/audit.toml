@@ -1,7 +1,7 @@
 # Configuration for `cargo audit` (also read by the audit-check action in the
 # Security Audit workflow).
 #
-# Only advisories for crates that are never compiled into this project belong
+# Only advisories for crates that are never compiled into Git-Tool belong
 # here. Each one must be re-checked with
 # `cargo tree --all-features --target all -i <crate>`, which prints nothing for
 # every crate listed below.
