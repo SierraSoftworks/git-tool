@@ -1,13 +1,17 @@
 ---
-home: true
+type: home
 title: Home
 
-actions:
-    - text: Get Started
-      link: /guide/
-    - text: Download
-      link: https://github.com/SierraSoftworks/git-tool/releases
-      type: secondary
+hero:
+    name: Git-Tool
+    tagline: Keep your repos organized without having to try.
+    actions:
+        - theme: brand
+          text: Get Started
+          link: /guide/
+        - theme: alt
+          text: Download
+          link: https://github.com/SierraSoftworks/git-tool/releases
 
 features:
     - title: Organized

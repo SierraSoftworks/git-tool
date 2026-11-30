@@ -1,6 +1,6 @@
 import { defineUserConfig, PageHeader } from "vuepress";
 import { viteBundler } from "@vuepress/bundler-vite";
-import { themeClassic } from "@vuepress/theme-classic";
+import { defaultTheme } from "@vuepress/theme-default";
 import { path } from "@vuepress/utils";
 
 import { googleAnalyticsPlugin } from "@vuepress/plugin-google-analytics";
@@ -38,47 +38,55 @@ export default defineUserConfig({
         }],
     ],
 
-    bundler: viteBundler(),
+    // The theme helper imports a VuePress `@temp` module, which only resolves when
+    // it is bundled into the SSR build rather than loaded from node_modules.
+    bundler: viteBundler({
+        viteOptions: { ssr: { noExternal: ["@vuepress/theme-helper"] } },
+    }),
 
     extendsPage(page, _app) {
         const fixedHeaders = page.headers || [];
         fixedHeaders.forEach((header) => fixPageHeader(header));
     },
 
-    theme: themeClassic({
+    theme: defaultTheme({
         logo: "https://cdn.sierrasoftworks.com/logos/icon.png",
 
-        repo: "SierraSoftworks/git-tool",
-        docsRepo: "SierraSoftworks/git-tool",
-        docsDir: "docs",
-        navbar: [
+        socialLinks: [
+            { icon: "github", link: "https://github.com/SierraSoftworks/git-tool" },
+        ],
+
+        editLink: {
+            pattern: "https://github.com/SierraSoftworks/git-tool/edit/main/docs/:path",
+            text: "Edit this page on GitHub",
+        },
+
+        nav: [
             {
                 text: "Getting Started",
                 link: "/guide/",
             },
             {
                 text: "Commands",
-                link: "/commands/",
-                children: [
-                    "/commands/README.md",
-                    "/commands/repos.md",
-                    "/commands/scratch.md",
-                    "/commands/dev.md",
-                    "/commands/tasks.md",
-                    "/commands/config.md",
-                    "/commands/setup.md",
+                items: [
+                    { link: "/commands/README.md" },
+                    { link: "/commands/repos.md" },
+                    { link: "/commands/scratch.md" },
+                    { link: "/commands/dev.md" },
+                    { link: "/commands/tasks.md" },
+                    { link: "/commands/config.md" },
+                    { link: "/commands/setup.md" },
                 ],
             },
             {
                 text: "Configuration",
-                link: "/config/",
-                children: [
-                    "/config/README.md",
-                    "/config/apps.md",
-                    "/config/services.md",
-                    "/config/features.md",
-                    "/config/registry.md",
-                    "/config/templates.md",
+                items: [
+                    { link: "/config/README.md" },
+                    { link: "/config/apps.md" },
+                    { link: "/config/services.md" },
+                    { link: "/config/features.md" },
+                    { link: "/config/registry.md" },
+                    { link: "/config/templates.md" },
                 ],
             },
             {
@@ -98,42 +106,42 @@ export default defineUserConfig({
             "/guide/": [
                 {
                     text: "Getting Started",
-                    children: [
-                        "/guide/README.md",
-                        "/guide/installation.md",
-                        "/guide/usage.md",
-                        "/guide/github.md",
-                        "/guide/updates.md",
-                        "/guide/migrating-v3.md",
-                        "/guide/reporting-errors.md",
-                        "/guide/faq.md",
+                    items: [
+                        { link: "/guide/README.md" },
+                        { link: "/guide/installation.md" },
+                        { link: "/guide/usage.md" },
+                        { link: "/guide/github.md" },
+                        { link: "/guide/updates.md" },
+                        { link: "/guide/migrating-v3.md" },
+                        { link: "/guide/reporting-errors.md" },
+                        { link: "/guide/faq.md" },
                     ],
                 },
             ],
             "/commands/": [
                 {
                     text: "Commands",
-                    children: [
-                        "/commands/README.md",
-                        "/commands/repos.md",
-                        "/commands/scratch.md",
-                        "/commands/dev.md",
-                        "/commands/tasks.md",
-                        "/commands/config.md",
-                        "/commands/setup.md",
+                    items: [
+                        { link: "/commands/README.md" },
+                        { link: "/commands/repos.md" },
+                        { link: "/commands/scratch.md" },
+                        { link: "/commands/dev.md" },
+                        { link: "/commands/tasks.md" },
+                        { link: "/commands/config.md" },
+                        { link: "/commands/setup.md" },
                     ],
                 },
             ],
             "/config/": [
                 {
                     text: "Configuration",
-                    children: [
-                        "/config/README.md",
-                        "/config/apps.md",
-                        "/config/services.md",
-                        "/config/features.md",
-                        "/config/registry.md",
-                        "/config/templates.md",
+                    items: [
+                        { link: "/config/README.md" },
+                        { link: "/config/apps.md" },
+                        { link: "/config/services.md" },
+                        { link: "/config/features.md" },
+                        { link: "/config/registry.md" },
+                        { link: "/config/templates.md" },
                     ],
                 },
             ],
