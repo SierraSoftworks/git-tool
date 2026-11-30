@@ -95,6 +95,29 @@ to clean them up once they've been merged.
  - `--base` controls the branch that a newly created worktree branch is based on.
  - `--rm` removes the worktree once the launched application exits.
 
+#### Sub-commands <Badge text="v3.12+"/>
+These work with every worktree git knows about, including ones created by other tools (for
+example coding agents which keep their worktrees in `.agents/worktrees/<name>`). A worktree is
+referred to by the name of its folder or by the branch it has checked out, and auto-completion
+offers the worktrees of the repository you are in.
+
+ - `gt wt cd [name]` changes your shell's directory to a worktree. Without a name, it takes you to
+   the root of the worktree you're currently in.
+ - `gt wt rm [name]` removes a worktree. Without a name, it removes the worktree you're currently in
+   and takes you back to the repository's main checkout. Git refuses to remove a worktree with
+   uncommitted changes or untracked files, and the worktree's branch is left in place for
+   [`gt prune`](#prune) to clean up.
+ - `gt wt path [name]` prints the path of a worktree, for use in scripts.
+
+Because `cd`, `rm` (or `remove`) and `path` are sub-commands, a branch which shares one of these
+names can't be opened by passing it as the first argument to `gt w`.
+
+::: warning Shell integration required
+A program can't change the directory of the shell which started it, so `gt wt cd`, `gt wt rm` and
+[`gt root`](#root) rely on the `gt` shell function that [`gt shell-init`](setup.md#shell-init)
+installs. Without it they print the directory instead.
+:::
+
 #### Example
 ``` powershell
 # Create (or open) a worktree for the current repository's feat/forgejo branch
@@ -114,6 +137,39 @@ gt w feat/forgejo --rm
 
 # List the existing worktrees for the current repository
 gt w
+
+# Jump into the worktree in .agents/worktrees/panes (or the one for the feat/panes branch)
+gt wt cd panes
+
+# Remove the worktree you're in and return to the main checkout
+gt wt rm
+```
+
+## root <Badge text="v3.12+"/>
+Takes you back to the root of the current repository's main checkout, from any sub-directory of the
+repository or any of its worktrees. For example, from
+`~/dev/github.com/acme/gateway/terraform/stack` or from the worktree in
+`~/dev/github.com/acme/gateway/.agents/worktrees/panes`, `gt root` takes you to
+`~/dev/github.com/acme/gateway`.
+
+Like `gt wt cd`, this relies on the `gt` function installed by [`gt shell-init`](setup.md#shell-init)
+to change your shell's directory, and prints the path when that isn't available.
+
+::: tip
+Short on keystrokes? Define your own shortcut for it, such as `alias rr="gt root"` (or
+`abbr rr "gt root"` in fish).
+:::
+
+#### Options
+ - `-p`, `--print` prints the path of the repository's root instead of changing into it.
+
+#### Example
+``` powershell
+# Go back to the root of the repository you're working in
+gt root
+
+# Use the repository's root in a script
+ls "$(git-tool root --print)"
 ```
 
 ## ignore <Badge text="v1.0+"/>

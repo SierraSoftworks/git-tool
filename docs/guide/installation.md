@@ -204,10 +204,7 @@ or `vi $PROFILE.CurrentUserAllHosts` and add the following to it:
 # Open this file with:
 # notepad $PROFILE.CurrentUserAllHosts
 
-# This adds an alias for Git-Tool so you can simply type "gt"
-New-Alias -Name gt -Value git-tool
-
-# This sets up autocomplete support for git-tool and "gt"
+# This sets up autocomplete support and the "gt" command
 Invoke-Expression (&git-tool shell-init powershell)
 ```
 
@@ -217,8 +214,6 @@ to your bash profile, which is run whenever you start a new terminal session.
 
 ```bash
 # ~/.bashrc
-
-alias gt="git-tool"
 eval "$(git-tool shell-init bash)"
 ```
 
@@ -228,7 +223,6 @@ to your zsh profile, which is run whenever you start a new terminal session.
 
 ```bash
 # ~/.zshrc
-alias gt="git-tool"
 eval "$(git-tool shell-init zsh)"
 ```
 
@@ -237,9 +231,8 @@ To get the most out of Git-Tool (including adding the `gt` alias), you'll need t
 to your fish config, which is run whenever you start a new terminal session.
 
 ```bash
-# ~/config.fish
-alias gt="git-tool"
-complete -f -c git-tool -a "(git-tool complete)"
+# ~/.config/fish/config.fish
+git-tool shell-init fish | source
 ```
 
 

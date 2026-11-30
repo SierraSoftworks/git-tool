@@ -37,6 +37,14 @@ automatically.
 It is responsible for generating a runnable shell command which initializes
 everything needed by Git-Tool for your environment.
 
+<Badge text="v3.12+"/> It also defines a `gt` shell function which wraps
+`git-tool`. A program can't change the directory of the shell which started it,
+so commands like [`gt root`](dev.md#root) and [`gt wt cd`](dev.md#worktree)
+write the directory they want you to move to into a temporary file (named by
+the `GITTOOL_CD_FILE` environment variable), and the `gt` function changes into
+it once Git-Tool exits. If you previously aliased `gt` to `git-tool`, remove the
+alias: the function replaces it.
+
 ::: tip Take a look at the [shell setup guide](../guide/installation.md) for
 detailed instructions on setting up your shell environment to get the most out
 of Git-Tool. :::
@@ -69,8 +77,8 @@ eval "$(git-tool shell-init zsh)"
 @tab fish
 
 ```bash
-# ~/config.fish
-complete -f -c git-tool -a "(git-tool complete)"
+# ~/.config/fish/config.fish
+git-tool shell-init fish | source
 ```
 
 :::

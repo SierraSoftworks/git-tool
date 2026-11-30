@@ -49,6 +49,29 @@ param([string]$commandName, [string]$wordToComplete, [int]$cursorPosition)
 }}
 }} -Native
 
+# `gt` runs Git-Tool and then moves into any directory it asked for (via the
+# file named by GITTOOL_CD_FILE), since Git-Tool can't change our location itself.
+Remove-Item -Path Alias:gt -Force -ErrorAction SilentlyContinue
+function global:gt {{
+    $cdFile = [System.IO.Path]::GetTempFileName()
+    $previous = $env:GITTOOL_CD_FILE
+    $env:GITTOOL_CD_FILE = $cdFile
+    try {{
+        & "{app}" @args
+        $code = $LASTEXITCODE
+    }} finally {{
+        $env:GITTOOL_CD_FILE = $previous
+    }}
+
+    $target = Get-Content -LiteralPath $cdFile -Raw -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $cdFile -Force -ErrorAction SilentlyContinue
+    if ($target) {{
+        Set-Location -LiteralPath $target.Trim()
+    }}
+
+    $global:LASTEXITCODE = $code
+}}
+
 $env:GITTOOL_SESSION_ID = "{session_id}"
 "#
         )
@@ -60,10 +83,7 @@ $env:GITTOOL_SESSION_ID = "{session_id}"
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"Invoke-Expression (&{app} shell-init powershell)
-New-Alias -Name gt -Value {app}"#
-        )
+        format!(r#"Invoke-Expression (&{app} shell-init powershell)"#)
     }
 }
 
@@ -81,7 +101,7 @@ if [ "${{BASH_VERSINFO[0]}}" -gt 4 ] || ([ "${{BASH_VERSINFO[0]}}" -eq 4 ] && [ 
 then
 source <("{app}" shell-init bash --full)
 else
-source /dev/stdin <<<"$("%s" shell-init bash --full)"
+source /dev/stdin <<<"$("{app}" shell-init bash --full)"
 fi
 "#
         )
@@ -107,8 +127,10 @@ _gittool_bash_autocomplete() {{
 
 complete -F _gittool_bash_autocomplete gt git-tool
 
+{wrapper}
 export GITTOOL_SESSION_ID="{session_id}"
-"#
+"#,
+            wrapper = posix_wrapper(&app)
         )
     }
 
@@ -118,10 +140,7 @@ export GITTOOL_SESSION_ID="{session_id}"
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"eval "$({app} shell-init bash)"
-alias gt={app}"#
-        )
+        format!(r#"eval "$({app} shell-init bash)""#)
     }
 }
 
@@ -148,10 +167,12 @@ _gittool_zsh_autocomplete() {{
     reply=( "${{(ps:\n:)completions}}" )
 }}
     
-compctl -U -K _gittool_zsh_autocomplete git-tool
+compctl -U -K _gittool_zsh_autocomplete git-tool gt
 
+{wrapper}
 export GITTOOL_SESSION_ID="{session_id}"
-"#
+"#,
+            wrapper = posix_wrapper(&app)
         )
     }
 
@@ -161,10 +182,7 @@ export GITTOOL_SESSION_ID="{session_id}"
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"eval "$({app} shell-init zsh)"
-alias gt={app}"#
-        )
+        format!(r#"eval "$({app} shell-init zsh)""#)
     }
 }
 
@@ -185,19 +203,89 @@ impl Shell for Fish {
 
         format!(
             r#"set -gx GITTOOL_SESSION_ID "{session_id}"
-complete -f -c {app} -a "({app} complete (commandline -cp))""#
+complete -f -c {app} -a "({app} complete (commandline -cp))"
+
+# `gt` runs Git-Tool and then moves into any directory it asked for (via the
+# file named by GITTOOL_CD_FILE), since Git-Tool can't change our directory itself.
+function gt --wraps "{app}" --description "Git-Tool, able to change your shell's directory"
+    set -l cd_file (mktemp)
+    or begin
+        command "{app}" $argv
+        return
+    end
+
+    env GITTOOL_CD_FILE=$cd_file "{app}" $argv
+    set -l code $status
+
+    if test -s $cd_file
+        cd (cat $cd_file)
+        or set code $status
+    end
+    command rm -f $cd_file
+    return $code
+end"#
         )
     }
 
     fn config_file(&self) -> &'static str {
-        "~/.fishrc"
+        "~/.config/fish/config.fish"
     }
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"eval "$({app} shell-init fish)"
-alias gt={app}"#
-        )
+        format!(r#"{app} shell-init fish | source"#)
+    }
+}
+
+/// The `gt` wrapper used by POSIX-like shells (bash and zsh). Git-Tool can't
+/// change the directory of the shell which started it, so it writes the
+/// directory it wants us to move to into the file named by `GITTOOL_CD_FILE`
+/// and this function changes into it once Git-Tool exits.
+fn posix_wrapper(app: &str) -> String {
+    format!(
+        r#"# `gt` runs Git-Tool and then moves into any directory it asked for (via the
+# file named by GITTOOL_CD_FILE), since Git-Tool can't change our directory itself.
+unalias gt 2>/dev/null
+gt() {{
+    local cd_file code
+    cd_file="$(mktemp "${{TMPDIR:-/tmp}}/gittool-cd.XXXXXX")" || {{
+        command "{app}" "$@"
+        return
+    }}
+
+    GITTOOL_CD_FILE="$cd_file" command "{app}" "$@"
+    code=$?
+
+    if [ -s "$cd_file" ]; then
+        cd -- "$(cat "$cd_file")" || code=$?
+    fi
+    rm -f -- "$cd_file"
+    return $code
+}}
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shell_installs_a_directory_changing_gt_function() {
+        let core = Core::builder().with_default_config().build();
+
+        for shell in get_shells() {
+            let init = shell.long_init(&core);
+            assert!(
+                init.contains("GITTOOL_CD_FILE"),
+                "the {} init script should hand Git-Tool a directory change file",
+                shell.name()
+            );
+            assert!(
+                !shell.install().contains("alias gt"),
+                "the {} install snippet must not alias `gt`, as an alias would shadow the wrapper function",
+                shell.name()
+            );
+        }
     }
 }
