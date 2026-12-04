@@ -69,8 +69,8 @@ eval "$(git-tool shell-init zsh)"
 @tab fish
 
 ```bash
-# ~/config.fish
-complete -f -c git-tool -a "(git-tool complete)"
+# ~/.config/fish/config.fish
+git-tool shell-init fish | source
 ```
 
 :::

@@ -81,7 +81,7 @@ if [ "${{BASH_VERSINFO[0]}}" -gt 4 ] || ([ "${{BASH_VERSINFO[0]}}" -eq 4 ] && [ 
 then
 source <("{app}" shell-init bash --full)
 else
-source /dev/stdin <<<"$("%s" shell-init bash --full)"
+source /dev/stdin <<<"$("{app}" shell-init bash --full)"
 fi
 "#
         )
@@ -190,14 +190,54 @@ complete -f -c {app} -a "({app} complete (commandline -cp))""#
     }
 
     fn config_file(&self) -> &'static str {
-        "~/.fishrc"
+        "~/.config/fish/config.fish"
     }
 
     fn install(&self) -> String {
         let app = app_path();
         format!(
-            r#"eval "$({app} shell-init fish)"
+            r#"{app} shell-init fish | source
 alias gt={app}"#
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_init_runs_the_full_init_through_the_app() {
+        let app = app_path();
+
+        for shell in get_shells() {
+            let init = shell.short_init();
+            let expected = format!("\"{app}\" shell-init {} --full", shell.name());
+
+            for line in init.lines().filter(|line| line.contains("shell-init")) {
+                assert!(
+                    line.contains(&expected),
+                    "the {} init script should run `{expected}`, got: {line}",
+                    shell.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fish_setup_uses_fish_syntax_and_config() {
+        let fish = get_shells()
+            .into_iter()
+            .find(|shell| shell.name() == "fish")
+            .expect("fish should be a supported shell");
+
+        assert!(
+            fish.config_file().ends_with("config.fish"),
+            "fish reads its configuration from config.fish"
+        );
+        assert!(
+            !fish.install().contains("$("),
+            "command substitution with $() is not portable across fish versions"
+        );
     }
 }
