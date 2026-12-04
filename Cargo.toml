@@ -1,6 +1,6 @@
 [package]
 name = "git-tool"
-version = "3.12.0"
+version = "4.0.0"
 authors = ["Benjamin Pannell <benjamin@pannell.dev>"]
 edition = "2024"
 

@@ -39,8 +39,9 @@ gt b -N feature/demo
 If you find yourself wanting to work on several branches of a repository at the same time,
 git's [worktree](https://git-scm.com/docs/git-worktree) feature is invaluable. The `gt worktree`
 command brings the same ergonomics you get from `gt open` and `gt switch` to worktrees: from within
-a repository it creates a worktree for the branch you've asked for and then launches your chosen
-application inside it.
+a repository (or one of its worktrees) it creates a worktree for the branch you've asked for and
+then takes your shell to it <Badge text="v4.0+"/>. Switching between worktrees is the same command
+with a different branch.
 
 Worktrees are stored within the [`worktrees` directory](../config/README.md#worktrees) configured in
 your config file, which defaults to a `worktrees` folder inside your development directory. Each
@@ -48,17 +49,14 @@ worktree is placed in its own folder named after the repository and branch, with
 repository's full name appended to keep repositories with the same short name from colliding.
 
 ::: tip
-Run `gt worktree` from within a repository to operate on the current repo (`gt w <branch> [app]`),
-just like `gt switch`. The branch is given first, optionally followed by an application.
+The branch comes first. Anything you add after it is run inside the worktree as a command (one of
+your apps or any other program), leaving your shell where it was. `KEY=VALUE` tokens before the
+command set environment variables for it. They apply only to that command: the repository's
+[worktree automation](tasks.md#worktree-automation) tasks are unaffected.
 
 If you don't specify a branch, Git-Tool will list the existing worktrees for the repository. The
 primary working tree is labelled `[primary]`, and worktrees with a detached `HEAD` are shown with
 their current commit.
-
-You can also append `KEY=VALUE` tokens to override environment variables for the launched
-application (for example `gt w feat/forgejo shell FOO=bar`). These overrides apply only to the
-launched application — the repository's [worktree automation](tasks.md#worktree-automation) tasks are
-unaffected — and are applied verbatim, taking precedence over any matching `environment` entry.
 :::
 
 ::: tip Worktree automation
@@ -77,9 +75,9 @@ in Windows and git (`git config --global core.longpaths true`).
 :::
 
 ::: warning
-Using `--rm` will only remove the worktree if all of your changes have been committed. If you have
+`--rm` will only remove a worktree if all of your changes have been committed. If you have
 uncommitted changes, Git-Tool will leave the worktree in place and let you know so that you don't
-lose any work — commit or discard your changes and then remove it with `git worktree remove <path>`.
+lose any work.
 
 Branches created for throwaway worktrees are left behind on purpose; use [`gt prune`](#prune)
 to clean them up once they've been merged.
@@ -93,24 +91,33 @@ to clean them up once they've been merged.
 #### Options
  - `-N`, `--no-create` prevents the branch from being created if it doesn't exist already.
  - `--base` controls the branch that a newly created worktree branch is based on.
- - `--rm` removes the worktree once the launched application exits.
+ - `--rm` removes the worktree: once the command exits when you provide one, straight away when
+   you don't. On its own (`gt w --rm`) it removes the worktree you are in and takes you back to
+   the repository. <Badge text="v4.0+"/>
+ - `--path` <Badge text="v4.0+"/> prints the directory of the branch's existing worktree, for use
+   in scripts. It never creates one.
+
+Options go before the branch: everything after it belongs to the command you are running.
 
 #### Example
 ``` powershell
-# Create (or open) a worktree for the current repository's feat/forgejo branch
+# Create (or go to) a worktree for the current repository's feat/forgejo branch
 gt w feat/forgejo
 
 # Open the feat/forgejo worktree in VS Code
 gt w feat/forgejo code
 
-# Open the feat/forgejo worktree in a shell with an environment override
-gt w feat/forgejo shell FOO=bar
+# Run the tests in the feat/forgejo worktree
+gt w feat/forgejo cargo test
 
 # Base a new worktree branch on origin/main
-gt w feat/forgejo --base origin/main
+gt w --base origin/main feat/forgejo
 
-# Open a throwaway worktree that is removed once you exit the shell
-gt w feat/forgejo --rm
+# Run a command in a throwaway worktree that is removed once it exits
+gt w --rm feat/forgejo cargo test
+
+# Remove the worktree you are in and go back to the repository
+gt w --rm
 
 # List the existing worktrees for the current repository
 gt w

@@ -12,13 +12,18 @@ gt o gh:SierraSoftworks/git-tool
 ```
 
 This will automatically clone the repo if it doesn't already exist on your
-machine and then open the first application in your [config](../config/apps.md)
-file.
+machine and then take your shell to it.
 
-You can also launch a specific application if you'd prefer.
+Anything you add after the repo is run inside it instead, leaving your shell
+where it was. That can be one of the applications in your [config](../config/apps.md)
+file, or any other command.
 
 ```powershell
-gt o code gh:SierraSoftworks/git-tool
+# Open the repo in VS Code
+gt o gh:SierraSoftworks/git-tool code
+
+# Run a command in the repo
+gt o gh:SierraSoftworks/git-tool git status
 ```
 
 ::: tip
@@ -35,18 +40,8 @@ repo to play around in.
 gt n --no-create-remote gh:YOURUSER/git-tool-example1
 ```
 
-If you'd like to open up the repo you just created (usually we do) you can either
-pass the `-o` command line option, or you can set the
-[`open_new_repo_in_default_app`](../config/features.md#open-new-repo-in-default-app)
-feature flag.
-
-```powershell
-# Tell Git-Tool to automatically open all new repos in your default app
-gt config feature open_new_repo_in_default_app true
-
-# Or pass the -o option explicitly
-gt n -o --no-create-remote gh:YOURUSER/git-tool-example2
-```
+Once the repo has been created, Git-Tool takes your shell to it so that you
+can get straight to work.
 
 ::: tip
 We're using the [`--no-create-remote`](../commands/repos.md#new) option here to prevent Git-Tool from automatically
@@ -61,21 +56,21 @@ really wanting to create repositories for it. That tends to happen quite a lot
 and Git-Tool has just the command to help make it easier. Meet [Scratchpads](../commands/scratch.md),
 the organized, weekly, folder where you can do exactly that.
 
-To open the current week's scratchpad, just run the following.
+To go to the current week's scratchpad, just run the following.
 
 ```powershell
-# Open the current week's scratchpad
+# Go to the current week's scratchpad
 gt s
 
-# Open a different week's scratchpad
+# Go to a different week's scratchpad
 gt s 2021w10
 ```
 
-As with the `gt open` command, [`gt scratch`](../commands/scratch.md) lets you open
-the scratchpad in a specific application if you would prefer.
+As with the `gt open` command, [`gt scratch`](../commands/scratch.md) lets you run
+an application or command in the scratchpad if you would prefer.
 
 ```powershell
-gt s shell
+gt s code
 ```
 
 ## More

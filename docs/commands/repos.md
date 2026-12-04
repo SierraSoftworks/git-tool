@@ -29,22 +29,53 @@ on the topic. If you are simply curious what that means, here's an example:
 ## open <Badge text="v1.0+"/>
 
 The first place you're likely to start with Git-Tool is opening a repo you want to work on.
-To do so, you'll use the `gt open` command, which allows you to launch a shell (or any other
-app you have defined in your [config](../config/README.md)) inside that repository's directory.
+`gt open <repo>` takes you there: it clones the repository if you don't have it yet and then
+changes the directory of the shell you ran it from. <Badge text="v4.0+"/>
 
-::: warning
-Aliases take precedence over repos, which take precedence over apps. *You can provide the app
-and the repo/alias in any order — Git-Tool will work out which token is which.*
+Anything you add after the repository is run as a command inside it, leaving your shell where it
+was. The command can be an app from your [config](../config/README.md) or any other program.
+
+```powershell
+# Go to a repository (cloning it if necessary)
+gt o gh:SierraSoftworks/git-tool
+
+# Run an app from your config in a repository
+gt o gh:SierraSoftworks/git-tool code
+
+# Run any other command in a repository
+gt o gh:SierraSoftworks/git-tool cargo build --release
+
+# Run an app in the repository you are in
+gt o code
+
+# Run any other command at the root of the repository you are in
+gt o -- cargo build
+
+# Set an environment variable for the command
+gt o FOO=bar gh:SierraSoftworks/git-tool make
+```
+
+#### How arguments are read
+
+- **The repository comes first.** Everything after it is the command, so
+  `cargo build --release` needs no quoting. Options for Git-Tool itself (like `--create`) go
+  before the repository.
+- **An app's name on its own** runs that app in the repository you are in (`gt o code`). An app
+  takes priority over a repository or [alias](config.md#config-alias) of the same name.
+- **`--`** runs any other command in the repository you are in (`gt o -- cargo build`).
+- **`KEY=VALUE`** tokens before the command set environment variables for it. They are applied
+  verbatim (they are **not** run through the [template](../config/templates.md) engine) and take
+  priority over the app's configured `environment`.
+
+::: tip
+Changing your shell's directory needs Git-Tool's [shell integration](setup.md#shell-init). Without
+it (in a script, or a shell we don't support yet) `gt open <repo>` launches your default app in
+the repository instead, and [`gt info --path`](#info) gives scripts a path to work with.
 :::
-
-You can also override environment variables for the launched application by appending one or more
-`KEY=VALUE` tokens to the command. These overrides are applied verbatim (they are **not** run
-through the [template](../config/templates.md) engine) and take precedence over any matching
-`environment` entry configured for the app.
 
 New applications can be configured either by making changes to your configuration, or by using the
 [`git-tool config add`](config.md#apps) command to install them from the GitHub registry. For example, you
-can use `gtconfig add apps/bash` to configure `bash` as an available app.
+can use `gt config add apps/bash` to configure `bash` as an available app.
 
 #### Aliases
 
@@ -58,28 +89,28 @@ can use `gtconfig add apps/bash` to configure `bash` as an available app.
 - `-R`/`--no-create-remote` <Badge text="v2.1+"/> will disable
   the [creation of a remote repository](../config/features.md#create-remote) when run with `-c`.
 
-#### Example
+## / and .. <Badge text="v4.0+"/>
+
+Two shortcuts take you back to the top of what you are working on, from however deep inside it
+you are.
+
+- `gt /` goes to the root of the [worktree](dev.md#worktree), [scratchpad](scratch.md) or
+  repository you are in.
+- `gt ..` goes to the root of the repository itself. From a worktree, that is the repository the
+  worktree was created from. `gt open` with no arguments does the same.
+
+Both run a command there instead when you provide one.
 
 ```powershell
-# Open a repository in your default application
-gt o gh:SierraSoftworks/git-tool
+# Back to the top of the current worktree, scratchpad or repository
+gt /
 
-# Open a Visual Studio shell in the current repository
-gt o vs
+# From a worktree, back to the repository it belongs to
+gt ..
 
-# Open a repository in VS Code
-gt o gh:SierraSoftworks/git-tool code
-
-# Open a repository in a shell with an environment variable override
-gt o gh:SierraSoftworks/git-tool shell FOO=bar
+# Run a command at the root without moving
+gt / cargo build
 ```
-
-::: tip
-If you are already inside a repository, you can specify only an app and it will launch in the
-context of the current repo, like `gt o vs` in the example above. *This can be very useful if
-the command you wish to run is on the complex end of the spectrum (like launching a Visual
-Studio developer console).*
-:::
 
 ## new <Badge text="v1.0+"/>
 
@@ -103,34 +134,27 @@ helping you quickly figure out where your repo should be created.
   the [creation of a remote repository](../config/features.md#create-remote).
 - `-E`/`--no-check-exists` <Badge text="v3.3+"/> will
   disable [checking if the repository already exists](../config/features.md#check-exists).
-- `-o`/`--open` <Badge text="v2.1+"/> will open this repository in your default application once it has been created.
-  You can make this behaviour the default with the [
-  `open_new_repo_in_default_app`](../config/features.md#open-new-repo-in-default-app) feature flag.
 - `-f`/`--fork`/`--from` <Badge text="v3.9+"/> create a fork of an existing remote (on supported services) or a copy of
   an existing remote repository (on unsupported services)
 
-You can also name an application to open the new repository with once it has been created (which
-implies `--open`), and append `KEY=VALUE` tokens to override environment variables for that
-application. As with [`gt open`](#open), these overrides are applied verbatim and take precedence
-over any matching `environment` entry configured for the app.
+Once the repository has been created, Git-Tool takes you into it <Badge text="v4.0+"/>. As with
+[`gt open`](#open), anything you add after the repository's name is run inside it as a command
+instead, and `KEY=VALUE` tokens before the command set environment variables for it.
 
 #### Example
 
 ```powershell
-# Create a new repository
+# Create a new repository and go to it
 gt n gh:notheotherben/demo
 
-# Create (and open) a new repository
-gt n --open gh:notheotherben/demo
-
-# Create a new repository and open it in a shell with an environment override
-gt n gh:notheotherben/demo shell FOO=bar
+# Create a new repository and open it in VS Code
+gt n gh:notheotherben/demo code
 
 # Create a new repository but don't create it remotely
 gt n --no-create-remote gh:notheotherben/demo
 
 # Fork a repository
-gt n gh:notheotherben/demo --fork gh:git-fixtures/basic
+gt n --fork gh:git-fixtures/basic gh:notheotherben/demo
 ```
 
 ## list <Badge text="v1.0+"/>
@@ -180,6 +204,11 @@ command.
 - `gt info`
 - `gt i`
 
+#### Options
+
+- `--path` <Badge text="v4.0+"/> prints only the repository's directory, which is the form to use
+  in scripts. It fails if you don't have the repository locally, and never clones it.
+
 #### Example
 
 ```powershell
@@ -188,6 +217,9 @@ gt i
 
 # Get information about a specific repository
 gt i sierrasoftworks/git-tool
+
+# Use a repository's path in a script
+cd "$(git-tool info --path sierrasoftworks/git-tool)"
 ```
 
 ::: tip
@@ -196,7 +228,7 @@ You can omit the repository name if you want to get information about your curre
 
 ## clone <Badge text="v2.1.19+"/>
 
-The `gt clone` command does everything the `gt open` command does, except open an application.
+The `gt clone` command does everything the `gt open` command does, except take you to the repository.
 If you're trying to quickly clone a list of repositories, such as when you're setting up your
 new dev-box, this is the command for you.
 
@@ -252,8 +284,7 @@ GitHub repository.
 ## remove <Badge text="v2.2.13+"/>
 
 The `gt remove` command will remove a repository from your local machine. This is particularly
-useful since a repository you have opened with [`gt open`](#open) will often have its shell spawned
-in the directory you are attempting to delete.
+useful when your shell is not in a convenient place to delete the directory from.
 
 #### Example
 

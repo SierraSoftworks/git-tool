@@ -9,8 +9,9 @@ command to install apps from the [registry](registry.md). If your favourite app 
 add it by following the [contribution guide](registry.md#contributing).
 
 ::: tip
-The first application in your config file will be launched by default if you do not specify an application
-in your command.
+The first application in your config file is your default app. It is launched by
+[`gt temp`](../commands/scratch.md#temp), and by the other commands when Git-Tool's
+[shell integration](../guide/installation.md#setting-up-your-shell) isn't available to move your shell.
 :::
 
 Here's an example of an app which uses all of the configuration options to launch a Visual Studio
@@ -30,11 +31,11 @@ apps:
 
 ## Configuration
 Applications in your Git-Tool configuration file have a `name` and `command`. The `name` is what you
-will use when launching the application (such as in `gt o my-app my-repo`) and the `command` is the
+will use when launching the application (such as in `gt o my-repo my-app`) and the `command` is the
 program which will be executed when you do.
 
 #### `name` <Badge text="required" type="danger"/>
-This is the name of the app which you will use when running commands like `gt o my-app` and `gt s my-app`.
+This is the name of the app which you will use when running commands like `gt o my-repo my-app` and `gt s my-app`.
 Usually it's a good idea to make this short and easy to type.
 
 ```yaml
@@ -80,11 +81,16 @@ so you can gather information about the repository or scratchpad you're targetin
 :::
 
 ::: tip Launch-time overrides
-You can override environment variables when you launch an application by appending `KEY=VALUE`
-tokens to [`gt open`](../commands/repos.md#open), [`gt scratch`](../commands/scratch.md#scratch),
-[`gt new`](../commands/repos.md#new) and [`gt worktree`](../commands/dev.md#worktree) — for example
-`gt o my-repo shell FOO=bar`. Unlike the values configured here, launch-time overrides are applied
+You can override environment variables when you launch an application by placing `KEY=VALUE`
+tokens before it in [`gt open`](../commands/repos.md#open), [`gt scratch`](../commands/scratch.md#scratch),
+[`gt new`](../commands/repos.md#new) and [`gt worktree`](../commands/dev.md#worktree), for example
+`gt o my-repo FOO=bar shell`. Unlike the values configured here, launch-time overrides are applied
 **literally** (they are not run through the [template](templates.md) engine) and take precedence over
 any matching `environment` entry (later-wins).
 :::
 
+::: tip Names which clash with repositories
+When the first thing you pass to a command exactly matches the name of an app, Git-Tool runs that
+app in the repository (or scratchpad) you are currently in. If you have a repository or alias with
+the same name, refer to it by its full name (`gt o gh:me/code`) to open it instead.
+:::

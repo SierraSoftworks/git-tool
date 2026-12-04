@@ -30,16 +30,32 @@ gt update v2.2.0
 
 ## shell-init <Badge text="v1.5+"/>
 
-The `gt shell-init` command is part of the magic that provides cross-platform
-autocomplete suggestions and lets us upgrade our infrastructure for that
-automatically.
+The `gt shell-init` command prints the script which integrates Git-Tool with your shell. You
+load it from your shell's profile, which means that it is regenerated whenever you update
+Git-Tool. The script sets up:
 
-It is responsible for generating a runnable shell command which initializes
-everything needed by Git-Tool for your environment.
+ - **The `gt` function** <Badge text="v4.0+"/>, which runs `git-tool` and then moves your shell
+   to the repository, worktree or scratchpad you asked for.
+ - **Autocompletion** for both `gt` and `git-tool`.
+ - **A marker** which lets Git-Tool tell you when the integration is loaded but something (like
+   an old `alias gt=git-tool`) is bypassing it.
 
-::: tip Take a look at the [shell setup guide](../guide/installation.md) for
-detailed instructions on setting up your shell environment to get the most out
-of Git-Tool. :::
+::: tip
+Take a look at the [shell setup guide](../guide/installation.md#setting-up-your-shell) for
+detailed instructions, and run [`gt doctor`](#doctor) to check that the integration is active.
+:::
+
+::: details How does the `gt` function move my shell?
+A program cannot change the directory of the shell which started it, so the `gt` function passes
+`git-tool` the name of a file (in the `GITTOOL_HANDOFF` environment variable) which does not exist
+yet, inside a directory only you can access. When a command wants to move your shell, Git-Tool
+creates that file and writes a `cd<TAB><path>` line to it; the function reads the file once
+`git-tool` exits, changes directory, and deletes it.
+
+If you maintain your own wrapper (for a shell we don't support yet), implementing this is all you
+need to do. When `GITTOOL_HANDOFF` isn't set, Git-Tool launches your default app in the target
+directory instead, as it did in v3.
+:::
 
 #### Example
 
@@ -74,6 +90,23 @@ git-tool shell-init fish | source
 ```
 
 :::
+
+## doctor
+
+The `gt doctor` command checks that your environment is set up correctly for Git-Tool and tells
+you how to fix anything which isn't.
+
+ - **Config** which development and scratchpad directories are in use, and whether Git-Tool
+   can access them.
+ - **Shell integration** <Badge text="v4.0+"/> whether the `gt` function is active in the
+   shell you ran it from, or is being bypassed by an old `alias gt`.
+ - **Services** whether Git-Tool can reach your hosting services, and whether telemetry is on.
+
+#### Example
+
+```powershell
+gt doctor
+```
 
 ## complete <Badge text="v1.2+"/> <Badge text="internal" type="warning"/>
 

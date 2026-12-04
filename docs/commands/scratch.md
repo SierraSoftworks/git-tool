@@ -27,9 +27,9 @@ The `gt scratch` command opens a weekly scratchpad for you to work in. It's a gr
 place for you to toss things you're hacking on, notes you're taking or just to have
 somewhere relatively organized to play around with a new toy.
 
-It works very similarly to the [`gt open`](repos.md#open) command, it just doesn't use git.
-That means you can still launch any of your configured applications just as you would
-if you were dealing with a repository. Have fun :smile:.
+It works just like the [`gt open`](repos.md#open) command, it just doesn't use git: `gt s` takes
+your shell to the scratchpad <Badge text="v4.0+"/>, and anything you add after its name is run
+there as a command instead. Have fun :smile:.
 
 #### Aliases
  - `gt scratch`
@@ -38,27 +38,24 @@ if you were dealing with a repository. Have fun :smile:.
 
 #### Example
 ```powershell
-# Open the current week's scratchpad in your default app
+# Go to the current week's scratchpad
 gt s
 
-# Open a specific week's scratchpad in your default app
+# Go to a specific week's scratchpad
 gt s 2021w10
 
 # Open the current week's scratchpad in VS Code
 gt s code
 
-# Open a specially named scratchpad folder
+# Go to a specially named scratchpad folder
 gt s 2021w10-super-important
 
-# Open the current week's scratchpad in a shell with an environment override
-gt s shell FOO=bar
-```
+# Run a command in a scratchpad
+gt s 2021w10 ls -la
 
-::: tip
-Just like [`gt open`](repos.md#open), you can append `KEY=VALUE` tokens to override environment
-variables for the launched application. These overrides are applied verbatim and take precedence
-over any matching `environment` entry configured for the app.
-:::
+# Run a command in the current week's scratchpad
+gt s -- ls -la
+```
 
 ::: tip
 You don't need to use our naming scheme if you don't want to, just run `gt s something` and
@@ -67,14 +64,13 @@ have an important project which you don't want to lose track of.*
 :::
 
 ## temp <Badge text="v3.6.0+" />
-The `gt temp` command is a shortcut for opening a temporary scratchpad which is automatically
-deleted when you close the launched application. This is useful when you want to quickly test
-something without leaving a mess behind.
+The `gt temp` command creates a temporary folder, runs a command in it and deletes the folder
+again once the command exits. This is useful when you want to quickly test something without
+leaving a mess behind.
 
 ::: tip
-The `gt temp` command creates a temporary folder in your current user's temporary directory
-and launches the specified application in that folder. When the application exits, the folder
-will be automatically deleted.
+The command can be one of your apps or any other program (`gt temp git clone <url> .`). If you
+don't provide one, your default app (the first one in your config) is launched.
 :::
 
 #### Aliases
@@ -90,7 +86,7 @@ gt tmp
 # Open a temporary scratchpad in PowerShell
 gt temp pwsh
 
-# Open a temporary scratchpad and don't delete it when you're done
+# Create a temporary scratchpad, go to it, and don't delete it afterwards
 gt temp --keep
 ```
 

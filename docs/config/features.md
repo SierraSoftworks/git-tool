@@ -69,16 +69,11 @@ support this feature it must include a supported [`api`](./services.md#api)
 field in its configuration.
 :::
 
-## `open_new_repo_in_default_app` <Badge text="v2.1.1+"/>
+## `open_new_repo_in_default_app` <Badge text="v2.1.1+"/> <Badge text="v4.x" type="warning" />
 
-- **Default** `false`
-
-When this feature flag is enabled, Git-Tool will automatically open newly
-created repositories in your default application when running `gt new`. This is
-equivalent to passing the `--open` flag.
-
-::: tip Use `gt config feature open_new_repo_in_default_app true` to turn this
-flag on directly from your command line.
+::: warning This feature flag is not supported in Git-Tool `v4.x`:
+[`gt new`](../commands/repos.md#new) always takes you to the repository it
+creates. You can remove the flag from your config.
 :::
 
 ## `always_open_best_match` <Badge text="v3.2+"/>
@@ -100,6 +95,10 @@ Git-Tool can send limited telemetry to [Sentry.io](https://sentry.io) and
 crashes and improve the tool for everyone. If you would like to share your
 telemetry with us, you can enable this feature flag.
 
+When this flag is off, Git-Tool makes no telemetry connections at all. When it
+is on, Git-Tool tells you so once <Badge text="v4.0+"/>, so that a setting you
+(or an old config file) made a long time ago doesn't go unnoticed.
+
 ::: tip Use `gt config feature telemetry true` to turn this flag on directly
 from your command line.
 :::
@@ -110,10 +109,12 @@ from your command line.
 
 Git-Tool receives regular updates and includes a built in
 [`gt update`](../commands/setup.md#update) command which you can use to update
-to the latest version. This feature flag controls whether Git-Tool will check
-for new updates when you open a repository and let you know about them when you
-exit it. This model is designed to avoid any latency penalties, while keeping
-you up to date with the latest updates.
+to the latest version. This feature flag controls whether Git-Tool looks for
+new releases and tells you about them.
+
+The check never slows your commands down <Badge text="v4.0+"/>: at most once a
+day Git-Tool starts a separate background process to look for a new release,
+and later commands print a one-line notice if it found one.
 
 ## `native_clone` <Badge text="v1.2.18+" /> <Badge text="v2.0+" type="warning"/>
 
