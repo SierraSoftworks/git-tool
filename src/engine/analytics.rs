@@ -35,6 +35,16 @@ impl Analytics {
         Self::default()
     }
 
+    /// Creates a handle which records nothing but still knows which shell
+    /// session it belongs to. This is what Git-Tool runs with unless telemetry
+    /// has been switched on.
+    pub fn without_session(session_id: impl ToString) -> Self {
+        Self {
+            session: None,
+            session_id: session_id.to_string(),
+        }
+    }
+
     /// Returns the session ID associated with this telemetry handle.
     pub fn session_id(&self) -> &str {
         &self.session_id

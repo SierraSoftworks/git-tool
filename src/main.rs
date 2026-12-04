@@ -14,7 +14,7 @@ use git_tool::{
     engine::{self, features},
     safe_eprintln, telemetry,
 };
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 use tracing_batteries::{Session, prelude::*};
 
 #[cfg(feature = "telemetry")]
@@ -22,56 +22,104 @@ type TelemetrySession = Arc<Session>;
 #[cfg(not(feature = "telemetry"))]
 type TelemetrySession = ();
 
+/// Commands which the shell runs on the user's behalf (on every prompt or key
+/// press) or which Git-Tool runs for itself. They would misrepresent how
+/// Git-Tool is used, and must stay fast, so they never report telemetry or talk
+/// to the user unless tracing was asked for.
+fn is_background_command(matches: &clap::ArgMatches) -> bool {
+    match matches.subcommand() {
+        Some(("shell-init" | "complete", _)) => true,
+        Some(("update", update)) => update.get_flag("check"),
+        _ => false,
+    }
+}
+
+/// Telemetry is opt-in: a session (and the network connections which come with
+/// it) only exists when the configuration switches it on, or when one command
+/// is being traced with `--trace`.
+fn wants_telemetry(matches: &clap::ArgMatches, config: Option<&engine::Config>) -> bool {
+    if !cfg!(feature = "telemetry") {
+        return false;
+    }
+
+    matches.get_flag("trace")
+        || (!is_background_command(matches)
+            && config.is_some_and(|config| config.get_features().has(features::TELEMETRY)))
+}
+
+fn load_config(matches: &clap::ArgMatches) -> Result<engine::Config, human_errors::Error> {
+    if let Some(cfg_file) = matches.get_one::<String>("config") {
+        engine::Config::from_file(std::path::Path::new(cfg_file))
+    } else if let Some(path) = engine::Config::default_path() {
+        Ok(engine::Config::from_file_or_default(&path))
+    } else {
+        Ok(engine::Config::default())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     std::process::exit({
+        let app = commands::app();
+
+        // A `--` given to a launch command is marked before clap sees it, since
+        // clap would otherwise swallow it without telling us where the command
+        // started.
+        let args = git_tool::completion::mark_separators(&app, std::env::args_os());
+        let parsed = app.clone().try_get_matches_from(args);
+
+        // The configuration says whether telemetry is switched on, so it is read
+        // before a session is started rather than after.
+        let config = parsed.as_ref().ok().map(load_config);
+
         let session_id = std::env::var("GITTOOL_SESSION_ID")
             .unwrap_or_else(|_| tracing_batteries::Analytics::session_id());
 
-        let session = telemetry::setup(&session_id);
+        let session: Option<TelemetrySession> = parsed
+            .as_ref()
+            .ok()
+            .filter(|matches| {
+                wants_telemetry(matches, config.as_ref().and_then(|c| c.as_ref().ok()))
+            })
+            .map(|_| telemetry::setup(&session_id));
 
-        let app = commands::app();
-
-        match host(app, &session, &session_id).await {
-            Ok(status) => {
-                telemetry::shutdown(session);
-                status
-            }
+        let status = match host(app, parsed, config, session.as_ref(), &session_id).await {
+            Ok(status) => status,
             Err(err) => {
-                if err.is(human_errors::Kind::System) {
-                    #[cfg(feature = "telemetry")]
+                #[cfg(feature = "telemetry")]
+                if let Some(session) = &session
+                    && err.is(human_errors::Kind::System)
+                {
                     session.record_human_error(&err);
                 }
 
-                telemetry::shutdown(session);
+                let _ = err;
                 1
             }
+        };
+
+        if let Some(session) = session {
+            telemetry::shutdown(session);
         }
+
+        status
     });
 }
 
-#[tracing::instrument(err, skip(app, session), fields(otel.name=EmptyField, command=EmptyField, exit_code=EmptyField, otel.status_code=0, exception=EmptyField))]
+#[tracing::instrument(err, skip(app, parsed, config, session), fields(otel.name=EmptyField, command=EmptyField, exit_code=EmptyField, otel.status_code=0, exception=EmptyField))]
 async fn host(
     app: clap::Command,
-    session: &TelemetrySession,
+    parsed: Result<clap::ArgMatches, clap::Error>,
+    config: Option<Result<engine::Config, human_errors::Error>>,
+    session: Option<&TelemetrySession>,
     session_id: &str,
 ) -> Result<i32, human_errors::Error> {
-    // A `--` given to a launch command is marked before clap sees it, since clap
-    // would otherwise swallow it without telling us where the command started.
-    let args = git_tool::completion::mark_separators(&app, std::env::args_os());
-
-    let matches = match app.clone().try_get_matches_from(args) {
+    let matches = match parsed {
         Ok(matches) => {
             if let Some(context) = matches.get_one::<String>("trace-context") {
                 load_trace_context(&Span::current(), context);
                 debug!("Loaded trace context from command line parameters.");
             }
-
-            let command_name = format!("gt {}", matches.subcommand_name().unwrap_or(""))
-                .trim()
-                .to_string();
-
-            Span::current().record("otel.name", command_name.as_str());
 
             matches
         }
@@ -79,19 +127,6 @@ async fn host(
             if error.kind() != clap::error::ErrorKind::DisplayVersion
                 && error.kind() != clap::error::ErrorKind::DisplayHelp =>
         {
-            Span::current()
-                .record("otel.status_code", 2_u32)
-                .record("exit_code", 1_u32)
-                .record("exception", display(&error));
-
-            #[cfg(feature = "telemetry")]
-            if session.enable().load(std::sync::atomic::Ordering::Relaxed) {
-                safe_eprintln!(
-                    "Trace ID: {:032x}",
-                    Span::current().context().span().span_context().trace_id()
-                );
-            }
-
             error.print().unwrap_or_default();
 
             return Err(human_errors::wrap_user(
@@ -104,18 +139,6 @@ async fn host(
         }
         Err(error) => {
             error.print().unwrap_or_default();
-
-            Span::current()
-                .record(
-                    "otel.name",
-                    if error.kind() == clap::error::ErrorKind::DisplayVersion {
-                        "gt --version"
-                    } else {
-                        "gt --help"
-                    },
-                )
-                .record("exit_code", 2_u32);
-
             return Ok(2);
         }
     };
@@ -123,38 +146,29 @@ async fn host(
     let subcommand_name = matches.subcommand_name().unwrap_or_default();
     let command_name = format!("gt {}", subcommand_name).trim().to_string();
 
-    #[cfg(feature = "telemetry")]
-    let telemetry_enabled = session.enable();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry_enabled = Arc::new(AtomicBool::new(false));
-
-    // Disable telemetry emission for the `shell-init` and `complete` subcommands, since they are invoked by the shell
-    // and not by the user directly (i.e. they mis-represent user engagement with the tool and lead to overly-chatty
-    // telemetry data).
-    if !matches.get_flag("trace")
-        && (subcommand_name == "shell-init" || subcommand_name == "complete")
-    {
-        telemetry_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
     Span::current()
         .record("command", command_name.as_str())
         .record("otel.name", command_name.as_str());
 
     #[cfg(feature = "telemetry")]
-    let _page = session.record_new_page(format!("/{}", subcommand_name));
+    let _page = session.map(|session| session.record_new_page(format!("/{}", subcommand_name)));
 
     #[cfg(feature = "telemetry")]
-    let analytics = engine::Analytics::new(session.clone(), session_id);
+    let analytics = match session {
+        Some(session) => engine::Analytics::new(session.clone(), session_id),
+        None => engine::Analytics::without_session(session_id),
+    };
     #[cfg(not(feature = "telemetry"))]
-    let analytics = engine::Analytics::disabled();
+    let analytics = engine::Analytics::without_session(session_id);
 
     // The event is named after the command so that a session trace reads
     // naturally; the name is one of the hard-coded subcommands (clap rejects
     // anything else before we get here) or `help` when none was given.
     let command_event = format!("commands::{}", matches.subcommand_name().unwrap_or("help"));
 
-    match run(matches, telemetry_enabled.clone(), analytics.clone()).await {
+    let config = config.unwrap_or_else(|| Ok(engine::Config::default()));
+
+    match run(matches, config, analytics.clone(), session.is_some()).await {
         Ok(-2) => {
             app.clone().print_help().unwrap_or_default();
 
@@ -199,19 +213,12 @@ async fn host(
                     command_event.clone(),
                     [
                         ("status", "failed".to_string()),
-                        (
-                            "error_kind",
-                            if error.is(human_errors::Kind::System) {
-                                "system".to_string()
-                            } else {
-                                "user".to_string()
-                            },
-                        ),
+                        ("error_kind", "user".to_string()),
                     ],
                 );
             }
 
-            if telemetry_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            if session.is_some() {
                 safe_eprintln!(
                     "Trace ID: {:032x}",
                     Span::current().context().span().span_context().trace_id()
@@ -223,42 +230,29 @@ async fn host(
     }
 }
 
-#[tracing::instrument(err, skip(matches, analytics), fields(command=matches.subcommand_name().unwrap_or("")))]
+#[tracing::instrument(err, skip(matches, config, analytics), fields(command=matches.subcommand_name().unwrap_or("")))]
 async fn run(
     matches: clap::ArgMatches,
-    telemetry_enabled: Arc<AtomicBool>,
+    config: Result<engine::Config, human_errors::Error>,
     analytics: engine::Analytics,
+    telemetry_enabled: bool,
 ) -> Result<i32, human_errors::Error> {
-    let core_builder = engine::Core::builder();
+    let core = engine::Core::builder()
+        .with_config(config?)
+        .with_analytics(analytics)
+        .build();
 
-    let core_builder = if let Some(cfg_file) = matches.get_one::<String>("config") {
-        debug!("Loading configuration file...");
-        core_builder.with_config_file(cfg_file)?
-    } else if let Some(dirs) = engine::Config::default_path() {
-        debug!("Loading configuration from default config file...");
-        core_builder.with_config_file_or_default(dirs)
-    } else {
-        warn!(
-            "No configuration file was specified and we were unable to determine the default configuration file location."
-        );
-        core_builder.with_default_config()
-    };
+    let background = is_background_command(&matches);
 
-    let core = core_builder.with_analytics(analytics).build();
-
-    // If telemetry is enabled in the config file, then turn it on here.
-    if !core.config().get_features().has(features::TELEMETRY) {
-        telemetry_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    // If the user explicitly enables tracing, then turn it on and print your trace ID
+    // If the user explicitly enables tracing, then print their trace ID
     if matches.get_flag("trace") {
         debug!("Tracing enabled by command line flag.");
-        telemetry_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
         safe_eprintln!(
             "Tracing enabled, your trace ID is: {:032x}",
             Span::current().context().span().span_context().trace_id()
         );
+    } else if telemetry_enabled && !background {
+        telemetry::notify_enabled_once(&core);
     }
 
     debug!("Looking for an appropriate matching command implementation.");
@@ -279,7 +273,21 @@ async fn run(
                 scope.set_tag("command", cmd.name());
             });
 
-            return cmd.run(&core, cmd_matches).await;
+            let result = cmd.run(&core, cmd_matches).await;
+
+            // A new release is announced from what an earlier check recorded;
+            // nothing here waits on the network.
+            if !background
+                && cmd.name() != "update"
+                && core
+                    .config()
+                    .get_features()
+                    .has(features::CHECK_FOR_UPDATES)
+            {
+                git_tool::update::notify_and_refresh(&core);
+            }
+
+            return result;
         }
     }
 

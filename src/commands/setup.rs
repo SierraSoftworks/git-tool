@@ -61,10 +61,15 @@ impl CommandRunnable for SetupCommand {
 
         let enable_telemetry = prompter
             .prompt_bool(
-                "Are you happy sharing crash reports and performance telemetry with us automatically? [Y/n]: ",
-                Some(true),
+                "Would you like to share crash reports and performance telemetry with us automatically? Each command waits for them to be sent before it returns. [y/N]: ",
+                Some(false),
             )?
-            .unwrap_or(true);
+            .unwrap_or(false);
+
+        // Someone who has just said yes does not need to be told about it again.
+        if enable_telemetry && let Some(state_dir) = crate::update::state_dir() {
+            crate::telemetry::acknowledge_enabled(&state_dir);
+        }
 
         let new_config = core
             .config()

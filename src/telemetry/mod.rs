@@ -79,3 +79,58 @@ pub fn shutdown(session: Arc<tracing_batteries::Session>) {
 
 #[cfg(not(feature = "telemetry"))]
 pub fn shutdown(_session: ()) {}
+
+/// Tells the user, the first time it applies, that telemetry is switched on in
+/// their configuration and what that costs them.
+///
+/// Telemetry used to be on unless it was declined during setup, and its cost was
+/// hidden behind applications which ran for hours. Commands now return in
+/// milliseconds, so anyone who still has it switched on deserves to know that
+/// each command waits for its reports to be sent, and how to stop that.
+pub fn notify_enabled_once(core: &crate::engine::Core) {
+    use std::io::Write;
+
+    let Some(state_dir) = crate::update::state_dir() else {
+        return;
+    };
+
+    if acknowledge_enabled(&state_dir) {
+        let _ = writeln!(
+            core.error_output(),
+            "Telemetry is switched on in your Git-Tool configuration, so each command sends crash reports and usage data before it returns. Run `gt config feature telemetry false` to switch it off. (This notice is only shown once.)"
+        );
+    }
+}
+
+/// Records that the user knows telemetry is switched on. Returns `true` when
+/// this is the first time, which is when they still need to be told.
+pub fn acknowledge_enabled(state_dir: &std::path::Path) -> bool {
+    let marker = state_dir.join("telemetry-notice");
+
+    std::fs::create_dir_all(state_dir).is_ok()
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enabled_notice_is_only_due_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+
+        assert!(
+            acknowledge_enabled(&state_dir),
+            "the first run should tell the user"
+        );
+        assert!(
+            !acknowledge_enabled(&state_dir),
+            "later runs should stay quiet"
+        );
+    }
+}
