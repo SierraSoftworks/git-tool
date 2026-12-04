@@ -7,7 +7,6 @@ pub const CHECK_EXISTS: &str = "check_exists";
 pub const MOVE_REMOTE: &str = "move_remote";
 pub const FORK_REMOTE: &str = "fork_remote";
 
-pub const OPEN_NEW_REPO: &str = "open_new_repo_in_default_app";
 pub const ALWAYS_OPEN_BEST_MATCH: &str = "always_open_best_match";
 
 pub const TELEMETRY: &str = "telemetry";
@@ -20,7 +19,6 @@ lazy_static! {
         CHECK_EXISTS,
         MOVE_REMOTE,
         FORK_REMOTE,
-        OPEN_NEW_REPO,
         ALWAYS_OPEN_BEST_MATCH,
         #[cfg(feature = "telemetry")]
         TELEMETRY,

@@ -21,6 +21,12 @@ impl CommandRunnable for UpdateCommand {
                 .help("Serialized state used to resume an in-progress update. Set automatically when the updater relaunches Git-Tool between phases.")
                 .hide(true)
                 .action(clap::ArgAction::Set))
+            .arg(Arg::new("check")
+                .long("check")
+                .help("Records whether a newer release is available, for other commands to report, without installing anything. Run in the background by Git-Tool itself at most once a day.")
+                .hide(true)
+                .conflicts_with_all(["state", "list", "target-version"])
+                .action(clap::ArgAction::SetTrue))
             .arg(Arg::new("list")
                 .long("list")
                 .help("Prints the list of available releases.")
@@ -76,6 +82,20 @@ impl CommandRunnable for UpdateCommand {
             ))?;
 
         let releases = manager.get_releases().await?;
+
+        if matches.get_flag("check") {
+            let latest = Release::get_latest(releases.iter().filter(|&r| {
+                r.get_variant().is_some() && r.version > current_version && !r.prerelease
+            }));
+
+            if let Some(state_dir) = crate::update::state_dir() {
+                crate::update::UpdateMarker::new(&state_dir)
+                    .record(latest.map(|release| &release.version))
+                    .to_human_error()?;
+            }
+
+            return Ok(0);
+        }
 
         if matches.get_flag("list") {
             write!(

@@ -1,54 +1,162 @@
-use clap::ArgMatches;
+use std::ffi::OsString;
+use std::io::Write;
 
-use crate::engine::{App, Core, Resolver};
+use clap::{Arg, ArgAction, ArgMatches};
+
+use crate::engine::{App, Core, Resolver, Target};
+
+/// Stands in for a `--` typed on the command line of a launch command.
+///
+/// clap consumes a leading `--` without leaving a trace, which would make
+/// `gt o -- cargo build` (run `cargo build` here) indistinguishable from
+/// `gt o cargo build` (run `build` in the repository `cargo`). [`mark_separators`]
+/// swaps each `--` for this marker before clap sees the command line; it starts
+/// with a NUL byte, which no real argument can contain.
+pub const SEPARATOR: &str = "\0--";
+
+/// The positional shared by every launch command: an optional target followed
+/// by an optional command and its arguments.
+///
+/// Everything from the first positional onwards is captured exactly as typed,
+/// so flags meant for the command (`cargo build --release`) need no quoting and
+/// flags meant for Git-Tool must come before the target.
+pub fn launch_args(help: &'static str) -> Arg {
+    Arg::new("args")
+        .help(help)
+        .value_name("ARGS")
+        .action(ArgAction::Append)
+        .trailing_var_arg(true)
+        .allow_hyphen_values(true)
+}
+
+/// Replaces the `--` tokens given to a launch command with [`SEPARATOR`], so
+/// that [`parse`] can tell where the user explicitly started their command.
+/// Command lines for any other command are returned untouched.
+pub fn mark_separators<I, S>(app: &clap::Command, argv: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+
+    // Find the subcommand: the first token which is neither a global flag nor
+    // the value of one.
+    let mut index = 1;
+    let mut subcommand = None;
+    while let Some(token) = argv.get(index).and_then(|token| token.to_str()) {
+        if !token.starts_with('-') {
+            subcommand = app.find_subcommand(token);
+            break;
+        }
+
+        let takes_separate_value = app.get_arguments().any(|arg| {
+            arg.get_action().takes_values()
+                && (arg
+                    .get_long()
+                    .is_some_and(|long| token == format!("--{long}"))
+                    || arg
+                        .get_short()
+                        .is_some_and(|short| token == format!("-{short}")))
+        });
+
+        index += if takes_separate_value { 2 } else { 1 };
+    }
+
+    let is_launch_command = subcommand.is_some_and(|cmd| {
+        cmd.get_arguments()
+            .any(|arg| arg.get_id() == "args" && arg.is_trailing_var_arg_set())
+    });
+
+    if is_launch_command {
+        for token in argv.iter_mut().skip(index + 1) {
+            if token == "--" {
+                *token = SEPARATOR.into();
+            }
+        }
+    }
+
+    argv
+}
 
 /// The result of classifying a launch command's arguments.
 ///
-/// Launch-style commands (`open`, `scratch`, `new`, `worktree`) declare a single
-/// `args` positional and hand it to [`parse`], which classifies the tokens into a
-/// strongly-typed target `T` (resolved via [`Resolver`]), an optional
-/// application, and any number of `KEY=VALUE` environment overrides.
+/// Launch commands (`open`, `scratch`, `new`, `worktree`) declare the
+/// [`launch_args`] positional and hand it to [`parse`], which splits it into a
+/// strongly-typed target `T` (resolved via [`Resolver`]) and an optional command
+/// to run within it.
 #[derive(Debug)]
 pub struct ParsedArgs<T> {
     /// The resolved target the command should operate on (e.g. a [`crate::engine::Repo`],
     /// [`crate::engine::Scratchpad`] or [`crate::engine::Branch`]).
     pub target: T,
-    /// The application named on the command line, if any. When `None` the command
-    /// should fall back to the configured default (see [`ParsedArgs::launch_app`]).
-    pub app: Option<App>,
-    /// Literal environment overrides, in the order they were provided. The value
-    /// keeps any additional `=` characters (e.g. `FOO=a=b` yields `("FOO", "a=b")`).
-    pub env: Vec<(String, String)>,
+    /// The command to run within the target: an application from the
+    /// configuration file or a command typed directly on the command line, with
+    /// its arguments and any `KEY=VALUE` overrides attached. When `None`, the
+    /// user asked to be taken to the target instead.
+    pub command: Option<App>,
+    /// Whether the target was named on the command line (as opposed to being
+    /// implied by the directory Git-Tool was run from).
+    pub explicit: bool,
 }
 
 impl<T> ParsedArgs<T> {
-    /// Returns the application to launch — the one named on the command line, or
-    /// the configured default when none was named — with the parsed environment
-    /// overrides applied verbatim.
-    pub fn launch_app(&self, core: &Core) -> Result<App, human_errors::Error> {
-        let base: App = match &self.app {
-            Some(app) => app.clone(),
-            None => core.resolve(())?,
-        };
-
-        Ok(base.with_overrides(self.env.clone()))
+    /// Completes a launch command within `target`: with no command the user's
+    /// shell is moved there, otherwise the command is run there and its exit
+    /// code is returned.
+    pub async fn launch(
+        &self,
+        core: &Core,
+        target: &(dyn Target + Send + Sync),
+    ) -> Result<i32, human_errors::Error> {
+        launch(core, target, self.command.as_ref(), self.explicit).await
     }
 }
 
-/// Classifies a launch command's `args` positional into a resolved target, an
-/// optional application, and environment overrides.
+/// Moves the user's shell into `target` when there is no `command`, otherwise
+/// runs the command there and returns its exit code.
+///
+/// Targets are matched loosely (`gt o tool` finds `gh:SierraSoftworks/git-tool`),
+/// so when the target was `named` on the command line we say where the command
+/// is about to run before it starts.
+pub async fn launch(
+    core: &Core,
+    target: &(dyn Target + Send + Sync),
+    command: Option<&App>,
+    named: bool,
+) -> Result<i32, human_errors::Error> {
+    match command {
+        None => core.enter(target).await,
+        Some(app) => {
+            if named {
+                let _ = writeln!(
+                    core.error_output(),
+                    "Running '{}' in {} ({})",
+                    app.get_name(),
+                    target,
+                    target.get_path().display()
+                );
+            }
+
+            core.launcher().run(app, target).await
+        }
+    }
+}
+
+/// Classifies a launch command's arguments into a resolved target and an
+/// optional command, following the grammar
+/// `[KEY=VALUE…] [target] [KEY=VALUE…] [--] [command [args…]]`.
 ///
 /// `context` is the target implied by the current environment (e.g. the current
 /// repository for `open`, the current scratchpad for `scratch`, or `None` when a
-/// target must be given explicitly). It is both the fallback target and the
-/// signal that a lone app-named token may be treated as an application.
+/// target must be given explicitly).
 ///
-/// A target is always required; the application is optional with a default. A
-/// token that matches a configured app name is treated as the app only when a
-/// target remains available (from another token or from `context`); otherwise it
-/// is the target (target-priority). So `gt wt shell` resolves the branch `shell`,
-/// `gt o shell` inside a repository launches the `shell` app in the current repo,
-/// and `gt o shell` outside a repository opens the repo `shell`.
+/// - The first token names the target and everything after it is the command.
+/// - A first token which exactly matches a configured application is the
+///   command instead, run within `context`, so that `gt o code` keeps opening
+///   the current repository. Without a `context` it is the target.
+/// - A leading `--` runs the command which follows it within `context`.
+/// - `KEY=VALUE` tokens are environment overrides until the command starts;
+///   after that every token belongs to the command.
 ///
 /// The target token is resolved through [`Resolver`], so the caller chooses what
 /// `T` to resolve to simply by annotating the return type.
@@ -61,58 +169,138 @@ where
     Core: for<'a> Resolver<&'a str, T>,
     T: Clone,
 {
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut env: Vec<(String, String)> = Vec::new();
+    let tokens = tokens(matches);
+    let (mut env, rest) = take_overrides(&tokens);
 
-    // A token is an environment override when it is shaped like `KEY=VALUE` and
-    // `KEY` is a valid environment variable identifier; everything else is a
-    // positional. The value retains any further `=` characters.
-    if let Some(values) = matches.get_many::<String>("args") {
-        for arg in values.map(|s| s.as_str()) {
-            match arg.split_once('=') {
-                Some((key, value)) if is_env_key(key) => {
-                    env.push((key.to_string(), value.to_string()))
-                }
-                _ => positionals.push(arg),
-            }
-        }
-    }
+    let (target, command): (Option<&str>, &[&str]) = match rest {
+        [] => (None, &[]),
+        [SEPARATOR, command @ ..] => (None, command),
+        [first, after @ ..] => {
+            let (more_env, command) = take_overrides(after);
 
-    let (app, target) = match positionals.as_slice() {
-        [] => (None, resolve_context(context)?),
-        // A single token becomes the app only when a target is still available
-        // from the current context; otherwise target-priority makes it the target.
-        [only] => match core.config().get_app(only) {
-            Some(app) if context.is_some() => (Some(app.clone()), resolve_context(context)?),
-            _ => (None, core.resolve(*only)?),
-        },
-        // With two tokens the one matching a configured app is the app and the
-        // other is the target, preferring the first as the app when both match.
-        [first, second] => {
-            if let Some(app) = core.config().get_app(first) {
-                (Some(app.clone()), core.resolve(*second)?)
-            } else if let Some(app) = core.config().get_app(second) {
-                (Some(app.clone()), core.resolve(*first)?)
+            if let [SEPARATOR, command @ ..] = command {
+                env.extend(more_env);
+                (Some(*first), command)
+            } else if core.config().get_app(first).is_none() {
+                env.extend(more_env);
+                (Some(*first), command)
+            } else if context.is_some() {
+                // Everything after an application's name is passed to it as typed.
+                (None, rest)
+            } else if after.is_empty() {
+                (Some(*first), command)
             } else {
                 return Err(human_errors::user(
                     format!(
-                        "Could not find application with name '{first}'. Make sure that you are using an application which is present in your configuration file, or install it with 'git-tool config add apps/{first}'."
+                        "'{first}' is one of your applications, but there is no current target to run it in. To run it in '{target}', put the target first: `{target} {first}`.",
+                        target = after.join(" ")
                     ),
-                    &["Check your configuration file for available applications."],
+                    &[
+                        "Name the target first, followed by the application you want to run in it.",
+                        "If you have a target which shares its name with this application, separate it from the command with `--`.",
+                    ],
                 ));
             }
         }
-        _ => {
-            return Err(human_errors::user(
-                "You provided too many arguments.",
-                &[
-                    "This command accepts at most an application and a target, along with any number of KEY=VALUE environment overrides.",
-                ],
-            ));
-        }
     };
 
-    Ok(ParsedArgs { target, app, env })
+    if let Some(flag) = target.filter(|target| target.starts_with('-')) {
+        return Err(human_errors::user(
+            format!("The option '{flag}' is not recognized by this command."),
+            &[
+                "Run the command with `--help` to see the options it supports.",
+                "If this option is meant for the command you are running, place it after the command's name.",
+            ],
+        ));
+    }
+
+    let command = command_from(core, command, env)?;
+
+    Ok(ParsedArgs {
+        explicit: target.is_some(),
+        target: match target {
+            Some(name) => core.resolve(name)?,
+            None => resolve_context(context)?,
+        },
+        command,
+    })
+}
+
+/// Reads the command given to a launch command which has no target argument
+/// (`gt /`, `gt ..`, `gt temp`), following the grammar
+/// `[KEY=VALUE…] [--] [command [args…]]`.
+pub fn parse_command(
+    core: &Core,
+    matches: &ArgMatches,
+) -> Result<Option<App>, human_errors::Error> {
+    let tokens = tokens(matches);
+    let (env, command) = take_overrides(&tokens);
+
+    let command = match command {
+        [SEPARATOR, command @ ..] => command,
+        command => command,
+    };
+
+    command_from(core, command, env)
+}
+
+fn tokens(matches: &ArgMatches) -> Vec<&str> {
+    matches
+        .get_many::<String>("args")
+        .map(|values| values.map(|s| s.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Splits the leading `KEY=VALUE` environment overrides off a list of tokens. A
+/// value keeps any further `=` characters (`FOO=a=b` yields `("FOO", "a=b")`).
+fn take_overrides<'a, 'b>(tokens: &'b [&'a str]) -> (Vec<(String, String)>, &'b [&'a str]) {
+    let overrides: Vec<(String, String)> = tokens
+        .iter()
+        .map_while(|token| match token.split_once('=') {
+            Some((key, value)) if is_env_key(key) => Some((key.to_string(), value.to_string())),
+            _ => None,
+        })
+        .collect();
+
+    let rest = &tokens[overrides.len()..];
+    (overrides, rest)
+}
+
+/// Builds the command to run from the tokens which follow the target: an
+/// application from the configuration file when the first token names one,
+/// otherwise a command to be found on the `PATH`.
+fn command_from(
+    core: &Core,
+    argv: &[&str],
+    env: Vec<(String, String)>,
+) -> Result<Option<App>, human_errors::Error> {
+    // Only the separator which started the command is ours; any other was
+    // typed for the command itself (`cargo run -- --help`).
+    let argv: Vec<&str> = argv
+        .iter()
+        .map(|token| if *token == SEPARATOR { "--" } else { token })
+        .collect();
+
+    let Some((head, args)) = argv.split_first() else {
+        return match env.first() {
+            None => Ok(None),
+            Some((key, _)) => Err(human_errors::user(
+                format!(
+                    "You set the environment variable '{key}' but did not provide a command to run with it."
+                ),
+                &[
+                    "Environment overrides only apply to a command which Git-Tool starts for you, so add one after them (for example `KEY=VALUE shell`).",
+                ],
+            )),
+        };
+    };
+
+    let app = match core.config().get_app(head) {
+        Some(app) => app.with_extra_args(args.iter().map(|arg| arg.to_string()).collect()),
+        None => App::raw(&argv).expect("the command has at least one token"),
+    };
+
+    Ok(Some(app.with_overrides(env)))
 }
 
 /// Resolves the fallback target from the current context, erroring when none is
@@ -145,6 +333,7 @@ fn is_env_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use crate::engine::Branch;
+    use rstest::rstest;
 
     fn core() -> Core {
         // The default configuration registers a `shell` application which we use
@@ -152,204 +341,188 @@ mod tests {
         Core::builder().with_default_config().build()
     }
 
-    /// Builds an `ArgMatches` with the given tokens bound to the `args`
-    /// positional, mirroring how the launch commands declare their arguments.
-    fn matches(tokens: &[&str]) -> ArgMatches {
-        clap::Command::new("test")
-            .arg(clap::Arg::new("args").action(clap::ArgAction::Append))
-            .get_matches_from(std::iter::once("test").chain(tokens.iter().copied()))
+    /// A launch command with one flag of its own, wrapped in a root command
+    /// with a value-taking global flag, mirroring the real command line.
+    fn app() -> clap::Command {
+        clap::Command::new("gt")
+            .arg(
+                Arg::new("config")
+                    .long("config")
+                    .short('c')
+                    .action(ArgAction::Set),
+            )
+            .subcommand(
+                clap::Command::new("open")
+                    .alias("o")
+                    .arg(launch_args("target and command"))
+                    .arg(Arg::new("create").long("create").action(ArgAction::SetTrue)),
+            )
+            .subcommand(clap::Command::new("other").arg(Arg::new("thing").last(true)))
+    }
+
+    /// Parses a command line (given as it would be typed after `gt o`) the way
+    /// the real binary does: separators are marked, then clap takes over.
+    fn matches(line: &str) -> ArgMatches {
+        let argv = mark_separators(&app(), "gt o".split(' ').chain(line.split_whitespace()));
+
+        app()
+            .get_matches_from(argv)
+            .subcommand_matches("open")
+            .expect("the open subcommand")
+            .clone()
     }
 
     fn branch(name: &str) -> Branch {
         name.parse().unwrap()
     }
 
+    /// A readable summary of a command: `name[raw] args… KEY=VALUE…`.
+    fn describe(command: Option<&App>) -> String {
+        let Some(app) = command else {
+            return "-".to_string();
+        };
+
+        std::iter::once(format!(
+            "{}{}",
+            app.get_name(),
+            if app.is_raw() { "[raw]" } else { "" }
+        ))
+        .chain(app.get_extra_args().iter().cloned())
+        .chain(app.get_overrides().iter().map(|(k, v)| format!("{k}={v}")))
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+
     // We resolve to `Branch` throughout: it resolves from a bare string without
     // touching the filesystem, so the tests focus purely on classification.
 
-    #[test]
-    fn normal_ordering() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["shell", "some-branch"])).unwrap();
+    #[rstest]
+    // Navigation: no command.
+    #[case::context_only("", Some("current"), "current", "-")]
+    #[case::target_only("feature", None, "feature", "-")]
+    #[case::target_over_context("feature", Some("current"), "feature", "-")]
+    #[case::app_name_without_context_is_target("shell", None, "shell", "-")]
+    #[case::invalid_env_key_is_target("1FOO=bar", None, "1FOO=bar", "-")]
+    #[case::empty_separator("--", Some("current"), "current", "-")]
+    // An application or a raw command after the target.
+    #[case::target_then_app("feature shell", None, "feature", "shell")]
+    #[case::target_then_app_args("feature shell -c ls", None, "feature", "shell -c ls")]
+    #[case::target_then_raw(
+        "feature cargo build --release",
+        None,
+        "feature",
+        "cargo[raw] build --release"
+    )]
+    #[case::flags_after_target_belong_to_command(
+        "feature cargo --create",
+        None,
+        "feature",
+        "cargo[raw] --create"
+    )]
+    #[case::inner_separator_is_kept(
+        "feature cargo run -- --help",
+        None,
+        "feature",
+        "cargo[raw] run -- --help"
+    )]
+    // An exact application name runs on the current target.
+    #[case::app_first("shell", Some("current"), "current", "shell")]
+    #[case::app_first_args(
+        "shell feature FOO=bar",
+        Some("current"),
+        "current",
+        "shell feature FOO=bar"
+    )]
+    // The explicit separator.
+    #[case::separator_first("-- cargo build", Some("current"), "current", "cargo[raw] build")]
+    #[case::separator_after_target("feature -- shell -l", Some("current"), "feature", "shell -l")]
+    #[case::separator_names_app_like_target(
+        "shell -- cargo",
+        Some("current"),
+        "shell",
+        "cargo[raw]"
+    )]
+    // Environment overrides apply until the command starts.
+    #[case::env_before_target("FOO=bar feature shell", None, "feature", "shell FOO=bar")]
+    #[case::env_after_target(
+        "feature FOO=a=b BAR= make CC=clang",
+        None,
+        "feature",
+        "make[raw] CC=clang FOO=a=b BAR="
+    )]
+    #[case::env_before_app("FOO=bar shell", Some("current"), "current", "shell FOO=bar")]
+    #[case::env_before_separator(
+        "FOO=bar -- cargo",
+        Some("current"),
+        "current",
+        "cargo[raw] FOO=bar"
+    )]
+    fn classification(
+        #[case] line: &str,
+        #[case] context: Option<&str>,
+        #[case] target: &str,
+        #[case] command: &str,
+    ) {
+        let context = context.map(branch);
+        let parsed = parse::<Branch>(&core(), context.as_ref(), &matches(line))
+            .unwrap_or_else(|err| panic!("{}", err));
+
+        assert_eq!(parsed.target.as_str(), target);
+        assert_eq!(describe(parsed.command.as_ref()), command);
         assert_eq!(
-            parsed.app.map(|a| a.get_name().to_string()),
-            Some("shell".into())
+            parsed.explicit,
+            parsed.target.as_str() != "current",
+            "a target is explicit exactly when it was named on the command line"
         );
-        assert_eq!(parsed.target.as_str(), "some-branch");
-        assert!(parsed.env.is_empty());
     }
 
-    #[test]
-    fn odd_ordering() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["some-branch", "shell"])).unwrap();
-        assert_eq!(
-            parsed.app.map(|a| a.get_name().to_string()),
-            Some("shell".into())
-        );
-        assert_eq!(parsed.target.as_str(), "some-branch");
-    }
+    #[rstest]
+    #[case::no_target("", None)]
+    #[case::command_without_target("-- cargo build", None)]
+    #[case::app_first_without_context("shell feature", None)]
+    #[case::env_without_command("FOO=bar", Some("current"))]
+    #[case::env_and_target_without_command("feature FOO=bar", None)]
+    #[case::unknown_flag("--bogus feature", None)]
+    fn rejected(#[case] line: &str, #[case] context: Option<&str>) {
+        let context = context.map(branch);
 
-    #[test]
-    fn app_only_with_context() {
-        let core = core();
-        let parsed =
-            parse::<Branch>(&core, Some(&branch("current")), &matches(&["shell"])).unwrap();
-        assert_eq!(
-            parsed.app.map(|a| a.get_name().to_string()),
-            Some("shell".into())
-        );
-        assert_eq!(parsed.target.as_str(), "current");
-    }
-
-    #[test]
-    fn target_only() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["some-branch"])).unwrap();
-        assert!(parsed.app.is_none());
-        assert_eq!(parsed.target.as_str(), "some-branch");
-    }
-
-    #[test]
-    fn app_named_token_without_context_is_target() {
-        let core = core();
-        // Without a context there is no fallback target, so target-priority makes
-        // an app-named token the target.
-        let parsed = parse::<Branch>(&core, None, &matches(&["shell"])).unwrap();
-        assert!(parsed.app.is_none());
-        assert_eq!(parsed.target.as_str(), "shell");
-    }
-
-    #[test]
-    fn non_app_token_with_context_is_target() {
-        let core = core();
-        let parsed =
-            parse::<Branch>(&core, Some(&branch("current")), &matches(&["other"])).unwrap();
-        assert!(parsed.app.is_none());
-        assert_eq!(parsed.target.as_str(), "other");
-    }
-
-    #[test]
-    fn no_args_with_context_uses_context() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, Some(&branch("current")), &matches(&[])).unwrap();
-        assert!(parsed.app.is_none());
-        assert_eq!(parsed.target.as_str(), "current");
-    }
-
-    #[test]
-    fn no_args_without_context() {
-        let core = core();
         assert!(
-            parse::<Branch>(&core, None, &matches(&[]))
-                .expect_err("a target is always required")
+            parse::<Branch>(&core(), context.as_ref(), &matches(line))
+                .expect_err("the command line should be rejected")
                 .is(human_errors::Kind::User)
         );
     }
 
     #[test]
-    fn unknown_app_with_two_tokens() {
-        let core = core();
-        assert!(
-            parse::<Branch>(&core, None, &matches(&["unknown", "other"]))
-                .expect_err("should error when neither token is an app")
-                .is(human_errors::Kind::User)
-        );
+    fn flags_before_the_target_are_ours() {
+        let matches = matches("--create feature cargo --create");
+        assert!(matches.get_flag("create"));
+
+        let parsed = parse::<Branch>(&core(), None, &matches).unwrap();
+        assert_eq!(parsed.target.as_str(), "feature");
+        assert_eq!(describe(parsed.command.as_ref()), "cargo[raw] --create");
     }
 
-    #[test]
-    fn too_many_positionals_error() {
-        let core = core();
-        assert!(
-            parse::<Branch>(&core, None, &matches(&["shell", "a", "b"]))
-                .expect_err("more than two positionals is an error")
-                .is(human_errors::Kind::User)
-        );
+    #[rstest]
+    #[case::none("", "-")]
+    #[case::app("shell -l", "shell -l")]
+    #[case::raw("cargo build", "cargo[raw] build")]
+    #[case::separator("-- cargo build", "cargo[raw] build")]
+    #[case::env("FOO=bar cargo", "cargo[raw] FOO=bar")]
+    fn command_only(#[case] line: &str, #[case] command: &str) {
+        let parsed = parse_command(&core(), &matches(line)).unwrap();
+        assert_eq!(describe(parsed.as_ref()), command);
     }
 
-    #[test]
-    fn env_simple() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["some-branch", "FOO=bar"])).unwrap();
-        assert_eq!(parsed.target.as_str(), "some-branch");
-        assert_eq!(parsed.env, vec![("FOO".to_string(), "bar".to_string())]);
-    }
-
-    #[test]
-    fn env_empty_value() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["some-branch", "FOO="])).unwrap();
-        assert_eq!(parsed.env, vec![("FOO".to_string(), String::new())]);
-    }
-
-    #[test]
-    fn env_value_with_equals() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["some-branch", "FOO=a=b"])).unwrap();
-        assert_eq!(parsed.env, vec![("FOO".to_string(), "a=b".to_string())]);
-    }
-
-    #[test]
-    fn invalid_env_key_is_target() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["1FOO=bar"])).unwrap();
-        assert!(parsed.app.is_none());
-        assert_eq!(parsed.target.as_str(), "1FOO=bar");
-        assert!(parsed.env.is_empty());
-    }
-
-    #[test]
-    fn empty_env_key_is_target() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["=bar"])).unwrap();
-        assert_eq!(parsed.target.as_str(), "=bar");
-        assert!(parsed.env.is_empty());
-    }
-
-    #[test]
-    fn env_key_named_like_app_is_override() {
-        let core = core();
-        // Documented collision: `env=prod` is a valid KEY=VALUE override.
-        let parsed =
-            parse::<Branch>(&core, Some(&branch("current")), &matches(&["env=prod"])).unwrap();
-        assert_eq!(parsed.target.as_str(), "current");
-        assert_eq!(parsed.env, vec![("env".to_string(), "prod".to_string())]);
-    }
-
-    #[test]
-    fn two_non_app_tokens_error() {
-        let core = core();
-        assert!(
-            parse::<Branch>(&core, None, &matches(&["foo", "bar"]))
-                .expect_err("neither token is an app")
-                .is(human_errors::Kind::User)
-        );
-    }
-
-    #[test]
-    fn mixed_app_target_and_env() {
-        let core = core();
-        let parsed =
-            parse::<Branch>(&core, None, &matches(&["shell", "some-branch", "FOO=bar"])).unwrap();
-        assert_eq!(
-            parsed.app.map(|a| a.get_name().to_string()),
-            Some("shell".into())
-        );
-        assert_eq!(parsed.target.as_str(), "some-branch");
-        assert_eq!(parsed.env, vec![("FOO".to_string(), "bar".to_string())]);
-    }
-
-    #[test]
-    fn launch_app_defaults_and_applies_overrides() {
-        let core = core();
-        let parsed = parse::<Branch>(&core, None, &matches(&["some-branch", "FOO=bar"])).unwrap();
-
-        // No app named, so we fall back to the default (`shell`) with overrides.
-        let app = parsed.launch_app(&core).unwrap();
-        assert_eq!(app.get_name(), "shell");
-        assert!(
-            app.get_overrides()
-                .contains(&("FOO".to_string(), "bar".to_string()))
-        );
+    #[rstest]
+    #[case::subcommand(&["gt", "open", "--", "a", "--", "b"], &["gt", "open", SEPARATOR, "a", SEPARATOR, "b"])]
+    #[case::alias(&["gt", "o", "repo", "--"], &["gt", "o", "repo", SEPARATOR])]
+    #[case::global_flag_value(&["gt", "--config", "o", "open", "--"], &["gt", "--config", "o", "open", SEPARATOR])]
+    #[case::short_global_flag(&["gt", "-c", "file", "o", "--"], &["gt", "-c", "file", "o", SEPARATOR])]
+    #[case::other_command(&["gt", "other", "--", "thing"], &["gt", "other", "--", "thing"])]
+    #[case::no_command(&["gt", "--"], &["gt", "--"])]
+    fn separators(#[case] argv: &[&str], #[case] expected: &[&str]) {
+        let marked = mark_separators(&app(), argv.iter().copied());
+        assert_eq!(marked, expected);
     }
 }

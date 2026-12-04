@@ -172,8 +172,8 @@ apps:
     command: powershell
 
 features:
-  #  Set this to false if you don't want to send crash information to us
-  telemetry: true
+  #  Set this to true if you'd like to send crash information to us
+  telemetry: false
 ```
 
 ## Checkpoint #2
@@ -191,12 +191,16 @@ readable.
 :::
 
 ## Setting up your Shell
-The last step in setting up Git-Tool is to configure your shell to support autocompletion and add the `gt` alias.
+The last step in setting up Git-Tool is to load its shell integration. This gives you the `gt`
+command, which can move your shell into your repositories, and autocompletion for it.
+
+::: warning Upgrading from v3?
+Remove any `alias gt=git-tool` (or `New-Alias -Name gt ...`) line from your profile: `gt` is now
+a function defined by `git-tool shell-init`, and an alias would bypass it.
+[`gt doctor`](../commands/setup.md#doctor) will tell you if that is happening.
+:::
 
 ### PowerShell
-To get the most out of Git-Tool (including adding the `gt` alias), you'll need to make changes
-to your PowerShell profile, which is run whenever you start a new command prompt.
-
 In an existing PowerShell terminal, open your profile file for modification using `notepad $PROFILE.CurrentUserAllHosts`
 or `vi $PROFILE.CurrentUserAllHosts` and add the following to it:
 
@@ -204,44 +208,38 @@ or `vi $PROFILE.CurrentUserAllHosts` and add the following to it:
 # Open this file with:
 # notepad $PROFILE.CurrentUserAllHosts
 
-# This adds an alias for Git-Tool so you can simply type "gt"
-New-Alias -Name gt -Value git-tool
-
-# This sets up autocomplete support for git-tool and "gt"
+# This sets up the "gt" command and autocomplete support
 Invoke-Expression (&git-tool shell-init powershell)
 ```
 
 ### bash
-To get the most out of Git-Tool (including adding the `gt` alias), you'll need to make changes
-to your bash profile, which is run whenever you start a new terminal session.
+Add the following to your bash profile, which is run whenever you start a new terminal session.
 
 ```bash
 # ~/.bashrc
-
-alias gt="git-tool"
 eval "$(git-tool shell-init bash)"
 ```
 
 ### zsh
-To get the most out of Git-Tool (including adding the `gt` alias), you'll need to make changes
-to your zsh profile, which is run whenever you start a new terminal session.
+Add the following to your zsh profile, which is run whenever you start a new terminal session.
 
 ```bash
 # ~/.zshrc
-alias gt="git-tool"
 eval "$(git-tool shell-init zsh)"
 ```
 
 ### fish
-To get the most out of Git-Tool (including adding the `gt` alias), you'll need to make changes
-to your fish config, which is run whenever you start a new terminal session.
+Add the following to your fish config, which is run whenever you start a new terminal session.
 
 ```bash
 # ~/.config/fish/config.fish
-alias gt="git-tool"
 git-tool shell-init fish | source
 ```
 
+::: tip
+Using a different shell? Git-Tool still works without the integration: `git-tool open` launches
+your default app (usually a shell) inside the repository instead of moving the shell you are in.
+:::
 
 ## Checkpoint #3
 You should now be fully set up. Restart your terminal to load the newest version of your profile and

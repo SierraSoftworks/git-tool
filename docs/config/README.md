@@ -166,8 +166,6 @@ aliases:
   gt: gh:SierraSoftworks/git-tool
 
 features:
-  open_new_repo_in_default_app: true
-
-  # Disable this if you don't want to report crashes to us
-  telemetry: true
+  # Enable this if you'd like to report crashes to us
+  telemetry: false
 ```

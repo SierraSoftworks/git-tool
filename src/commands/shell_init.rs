@@ -1,5 +1,8 @@
 use super::*;
-use crate::{completion::get_shells, errors::HumanErrorResultExt};
+use crate::{
+    completion::{ShellInit, get_shells},
+    errors::HumanErrorResultExt,
+};
 use clap::Arg;
 use tracing_batteries::prelude::*;
 
@@ -17,7 +20,7 @@ impl CommandRunnable for ShellInitCommand {
         let mut cmd = clap::Command::new(self.name())
             .version("1.0")
             .about("configures your shell for use with Git-Tool")
-            .long_about("Used to configure your shell environment to ensure that it works correctly with Git-Tool, including auto-complete support.");
+            .long_about("Used to configure your shell environment to ensure that it works correctly with Git-Tool. It sets up auto-completion and defines the `gt` function, through which commands like `gt open <repo>` change the directory of your shell.");
 
         for shell in shells {
             cmd = cmd.subcommand(
@@ -50,7 +53,8 @@ where {
                 ))?;
 
                 if matches.get_flag("full") {
-                    write!(output, "{}", shell.long_init(core)).to_human_error()?;
+                    write!(output, "{}", shell.long_init(&ShellInit::new(core)))
+                        .to_human_error()?;
                 } else {
                     write!(output, "{}", shell.short_init()).to_human_error()?;
                 }

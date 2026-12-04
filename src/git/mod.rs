@@ -8,6 +8,7 @@ mod fetch;
 mod init;
 mod remote;
 mod switch;
+mod working_tree;
 mod worktree;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use init::git_init;
 #[allow(unused_imports)]
 pub use remote::{git_remote_add, git_remote_list, git_remote_rename, git_remote_set_url};
 pub use switch::git_switch;
+pub use working_tree::WorkingTree;
 #[allow(unused_imports)]
 pub use worktree::{
     Worktree, git_worktree_add, git_worktree_is_clean, git_worktree_list, git_worktree_remove,

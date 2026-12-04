@@ -16,6 +16,18 @@ pub struct App {
     /// not part of the persisted configuration.
     #[serde(skip)]
     overrides: Vec<(String, String)>,
+
+    /// Literal arguments provided on the command line. They are appended after
+    /// the configured `args` exactly as typed (they are never run through the
+    /// template engine) and are not part of the persisted configuration.
+    #[serde(skip)]
+    extra_args: Vec<String>,
+
+    /// Set for a command typed directly on the command line (as opposed to an
+    /// application from the configuration file). Its command and arguments are
+    /// passed to the operating system exactly as typed.
+    #[serde(skip)]
+    raw: bool,
 }
 
 impl App {
@@ -51,6 +63,42 @@ impl App {
     pub fn get_overrides(&self) -> &[(String, String)] {
         &self.overrides
     }
+
+    /// Builds an application from a command typed directly on the command line
+    /// (for example `cargo build --release`). The command is looked up on the
+    /// `PATH` and receives its arguments exactly as they were typed. Returns
+    /// `None` when `argv` is empty.
+    pub fn raw<S: AsRef<str>>(argv: &[S]) -> Option<App> {
+        let (command, args) = argv.split_first()?;
+
+        Some(App {
+            name: command.as_ref().to_string(),
+            command: command.as_ref().to_string(),
+            args: Vec::new(),
+            environment: Vec::new(),
+            overrides: Vec::new(),
+            extra_args: args.iter().map(|a| a.as_ref().to_string()).collect(),
+            raw: true,
+        })
+    }
+
+    /// Returns `true` when this application is a command typed directly on the
+    /// command line rather than one defined in the configuration file.
+    pub fn is_raw(&self) -> bool {
+        self.raw
+    }
+
+    /// Returns a copy of this application with the provided literal arguments
+    /// appended after its configured ones.
+    pub fn with_extra_args(&self, extra_args: Vec<String>) -> App {
+        let mut app = self.clone();
+        app.extra_args = extra_args;
+        app
+    }
+
+    pub fn get_extra_args(&self) -> &[String] {
+        &self.extra_args
+    }
 }
 
 impl Display for App {
@@ -72,6 +120,9 @@ impl Display for App {
         write!(f, "{}", &self.command)?;
         if !self.args.is_empty() {
             write!(f, " {}", &self.args.join(" "))?;
+        }
+        if !self.extra_args.is_empty() {
+            write!(f, " {}", self.extra_args.join(" "))?;
         }
 
         Ok(())
@@ -130,6 +181,8 @@ impl From<&mut AppBuilder> for App {
             args: builder.args.clone(),
             environment: builder.environment.clone(),
             overrides: Vec::new(),
+            extra_args: Vec::new(),
+            raw: false,
         }
     }
 }
@@ -151,5 +204,20 @@ mod tests {
         assert_eq!(app.get_command(), "/bin/sh");
         assert_eq!(app.get_args(), vec!["-c", "echo $TEST"]);
         assert_eq!(app.get_environment(), vec!["TEST=test"]);
+        assert!(!app.is_raw());
+    }
+
+    #[test]
+    fn raw_command() {
+        let app = App::raw(&["cargo", "build", "--release"]).expect("a command was given");
+
+        assert!(app.is_raw());
+        assert_eq!(app.get_command(), "cargo");
+        assert_eq!(app.get_extra_args(), ["build", "--release"]);
+
+        assert!(
+            App::raw::<&str>(&[]).is_none(),
+            "an empty command is not runnable"
+        );
     }
 }

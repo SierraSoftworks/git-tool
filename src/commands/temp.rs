@@ -1,8 +1,8 @@
 use super::async_trait;
 use super::*;
-use crate::engine::{Resolver, Target, TempMode, TempTarget};
+use crate::completion::launch_args;
+use crate::engine::{App, Resolver, Target, TempMode, TempTarget};
 use crate::errors::HumanErrorResultExt;
-use clap::Arg;
 use tracing_batteries::prelude::*;
 
 pub struct TempCommand;
@@ -16,30 +16,27 @@ impl CommandRunnable for TempCommand {
 
     fn app(&self) -> clap::Command {
         clap::Command::new(self.name())
-            .version("1.0")
+            .version("2.0")
             .visible_alias("tmp")
-            .about("opens a temporary folder which will be removed when the shell is closed")
-            .arg(
-                Arg::new("app")
-                    .help("The name of the application to launch.")
-                    .index(1),
-            )
+            .about("opens a temporary folder which is removed when you are done with it")
+            .long_about("This command creates a temporary directory and runs a command within it, removing the directory again once the command exits. The command may be an application from your configuration file (`gt temp code`) or any other program along with its arguments (`gt temp git clone <url> .`); when you do not provide one, your default application (the first one in your configuration file) is used.
+
+Use `--keep` to leave the directory in place. With `--keep` and no command, your shell is moved into the new directory if Git-Tool's shell integration is loaded (see `git-tool shell-init`).
+
+Options for Git-Tool itself must come before the command, and KEY=VALUE tokens placed before the command set environment variables for it.")
+            .arg(launch_args("The command to run within the temporary directory (defaults to your default application)."))
             .arg(
                 Arg::new("keep")
                     .long("keep")
                     .short('k')
-                    .help("do not remove the temp directory when the app exits.")
+                    .help("do not remove the temp directory when the command exits.")
                     .action(clap::ArgAction::SetTrue),
             )
     }
 
     #[tracing::instrument(name = "gt temp", err, skip(self, core, matches))]
     async fn run(&self, core: &Core, matches: &ArgMatches) -> Result<i32, human_errors::Error> {
-        let app = if let Some(app) = matches.get_one::<String>("app") {
-            core.config().get_app(app).ok_or_else(|| human_errors::user("The specified application does not exist.", &["Make sure you have added the application to your config file using 'git-tool config add apps/bash' or similar."]))?
-        } else {
-            core.config().get_default_app().ok_or_else(|| human_errors::user("No default application available.", &["Make sure that you add an app to your config file using 'git-tool config add apps/bash' or similar."]))?
-        };
+        let command = crate::completion::parse_command(core, matches)?;
 
         let mode = if matches.get_flag("keep") {
             TempMode::Retain
@@ -53,8 +50,23 @@ impl CommandRunnable for TempCommand {
             writeln!(core.output(), "temp path: {}", temp.get_path().display()).to_human_error()?;
         }
 
-        let status = core.launcher().run(app, &temp).await?;
-        temp.close()?;
+        let status = match (command, mode) {
+            (Some(app), _) => core.launcher().run(&app, &temp).await?,
+            // A directory which is going to stay can simply be entered.
+            (None, TempMode::Retain) => core.enter(&temp).await?,
+            // One which is removed afterwards needs something to wait for: its
+            // lifetime is that of the default application.
+            (None, TempMode::Cleanup) => {
+                let app: App = core.resolve(())?;
+                core.launcher().run(&app, &temp).await?
+            }
+        };
+
+        // Closing a temporary directory removes it whether or not it was meant
+        // to be kept, so one which should stay is simply left alone.
+        if mode == TempMode::Cleanup {
+            temp.close()?;
+        }
 
         Ok(status)
     }
@@ -70,18 +82,15 @@ impl CommandRunnable for TempCommand {
 mod tests {
     use super::*;
     use crate::engine::*;
+    use rstest::rstest;
+    use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
 
-    #[tokio::test]
-    async fn run_no_args() {
-        let cmd = TempCommand {};
-
-        let args = cmd.app().get_matches_from(vec!["temp"]);
-
-        let temp = tempfile::tempdir().unwrap();
-        let cfg = Config::from_str(&format!(
+    /// A core which records where its temporary directory was created.
+    fn core(launcher: impl FnMut(&mut MockLauncher)) -> (Core, Arc<RwLock<Option<PathBuf>>>) {
+        let cfg = Config::from_str(
             "
-directory: {}=
+directory: /dev
 
 apps:
   - name: test-app
@@ -89,13 +98,13 @@ apps:
     args:
         - '{{ .Target.Name }}'
 ",
-            temp.path().display(),
-        ))
+        )
         .unwrap();
 
         let temp_path = Arc::new(RwLock::new(None));
         let core = Core::builder()
             .with_config(cfg)
+            .with_null_console()
             .with_mock_resolver(|mock| {
                 let temp_path = temp_path.clone();
                 mock.expect_get_temp().returning(move |mode| {
@@ -104,117 +113,63 @@ apps:
                     Ok(temp)
                 });
             })
-            .with_mock_launcher(|mock| {
-                let temp_path = temp_path.clone();
-                mock.expect_run()
-                    .once()
-                    .withf(move |app, target| {
-                        app.get_name() == "test-app"
-                            && target.get_path() == *temp_path.read().unwrap().as_ref().unwrap()
-                    })
-                    .returning(|_, _| Box::pin(async { Ok(5) }));
-            })
+            .with_mock_launcher(launcher)
             .build();
 
-        match cmd.run(&core, &args).await {
-            Ok(status) => {
-                assert_eq!(status, 5, "it should forward the status code from the app");
-            }
-            Err(err) => panic!("{}", err.message()),
-        }
+        (core, temp_path)
+    }
+
+    #[rstest]
+    #[case::default_app(&[], "test-app", false)]
+    #[case::named_app(&["test-app"], "test-app", false)]
+    #[case::raw_command(&["git", "init"], "git", true)]
+    #[tokio::test]
+    async fn runs_a_command_then_removes_the_directory(
+        #[case] line: &[&str],
+        #[case] name: &'static str,
+        #[case] raw: bool,
+    ) {
+        let cmd = TempCommand {};
+        let args = cmd
+            .app()
+            .get_matches_from(std::iter::once("temp").chain(line.iter().copied()));
+
+        let (core, temp_path) = core(|mock| {
+            mock.expect_hand_off().never();
+            mock.expect_run()
+                .once()
+                .withf(move |app, target| {
+                    app.get_name() == name && app.is_raw() == raw && target.get_path().exists()
+                })
+                .returning(|_, _| Box::pin(async { Ok(5) }));
+        });
+
+        assert_eq!(
+            cmd.run(&core, &args).await.unwrap(),
+            5,
+            "it should forward the status code from the command"
+        );
 
         assert!(
             !temp_path.read().unwrap().as_ref().unwrap().exists(),
-            "the temp dir should be removed when the app exits"
+            "the temp dir should be removed when the command exits"
         );
     }
 
     #[tokio::test]
-    async fn run_only_app() {
+    async fn keep_moves_the_shell_and_leaves_the_directory() {
         let cmd = TempCommand {};
+        let args = cmd.app().get_matches_from(vec!["temp", "--keep"]);
 
-        let args = cmd.app().get_matches_from(vec!["temp", "test-app"]);
-
-        let temp = tempfile::tempdir().unwrap();
-        let cfg = Config::from_str(&format!(
-            "
-directory: {}
-
-apps:
-  - name: test-app
-    command: test
-    args:
-        - '{{ .Target.Name }}'
-",
-            temp.path().display(),
-        ))
-        .unwrap();
-
-        let temp_path = Arc::new(RwLock::new(None));
-        let core = Core::builder()
-            .with_config(cfg)
-            .with_mock_resolver(|mock| {
-                let temp_path = temp_path.clone();
-                mock.expect_get_temp().returning(move |mode| {
-                    let temp = TempTarget::new(mode).unwrap();
-                    *temp_path.write().unwrap() = Some(temp.get_path().to_owned());
-                    Ok(temp)
-                });
-            })
-            .with_mock_launcher(|mock| {
-                let temp_path = temp_path.clone();
-                mock.expect_run()
-                    .once()
-                    .withf(move |app, target| {
-                        app.get_name() == "test-app"
-                            && target.get_path() == *temp_path.read().unwrap().as_ref().unwrap()
-                    })
-                    .returning(|_, _| Box::pin(async { Ok(0) }));
-            })
-            .build();
+        let (core, temp_path) = core(|mock| {
+            mock.expect_hand_off().once().returning(|_| Ok(true));
+            mock.expect_run().never();
+        });
 
         cmd.assert_run_successful(&core, &args).await;
 
-        assert!(
-            !temp_path.read().unwrap().as_ref().unwrap().exists(),
-            "the temp dir should be removed when the app exits"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_unknown_app() {
-        let cmd = TempCommand {};
-
-        let args = cmd.app().get_matches_from(vec!["temp", "unknown-app"]);
-
-        let temp = tempfile::tempdir().unwrap();
-        let cfg = Config::from_str(&format!(
-            "
-directory: {}
-
-apps:
-  - name: test-app
-    command: test
-    args:
-        - '{{ .Target.Name }}'
-",
-            temp.path().display(),
-        ))
-        .unwrap();
-
-        let core = Core::builder()
-            .with_config(cfg)
-            .with_mock_resolver(|mock| {
-                mock.expect_get_temp()
-                    .returning(|mode| Ok(TempTarget::new(mode).unwrap()));
-            })
-            .with_mock_launcher(|mock| {
-                mock.expect_run().never();
-            })
-            .build();
-
-        cmd.run(&core, &args)
-            .await
-            .expect_err("should fail if an unknown app is specified");
+        let temp_path = temp_path.read().unwrap().clone().unwrap();
+        assert!(temp_path.exists(), "the temp dir should be left in place");
+        std::fs::remove_dir_all(temp_path).unwrap();
     }
 }

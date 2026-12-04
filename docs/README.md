@@ -44,12 +44,12 @@ shells.
 ## Example
 
 ```powershell
-# Open the sierrasoftworks/git-tool repo in your default app (bash by default)
+# Go to the sierrasoftworks/git-tool repo
 # This will clone the repo automatically if you don't have it yet.
 gt o sierrasoftworks/git-tool
 
 # Open the github.com/sierrasoftworks/git-tool repo in VS Code (if listed in your config)
-gt o code gh:sierrasoftworks/git-tool
+gt o gh:sierrasoftworks/git-tool code
 
 # Create a new repository and instruct GitHub to create the repo as well, if you
 # have permission to do so.

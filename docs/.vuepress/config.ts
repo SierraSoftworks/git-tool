@@ -113,6 +113,7 @@ export default defineUserConfig({
                         { link: "/guide/github.md" },
                         { link: "/guide/updates.md" },
                         { link: "/guide/migrating-v3.md" },
+                        { link: "/guide/migrating-v4.md" },
                         { link: "/guide/reporting-errors.md" },
                         { link: "/guide/faq.md" },
                     ],
