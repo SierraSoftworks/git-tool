@@ -487,6 +487,12 @@ mod tests {
             .output()
             .is_ok();
         if !installed {
+            // GitHub's runners all ship PowerShell 7, so a skip there would
+            // leave the function untested everywhere.
+            assert!(
+                program != "pwsh" || std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "pwsh should be installed on CI"
+            );
             eprintln!("skipping: {program} is not installed");
             return None;
         }

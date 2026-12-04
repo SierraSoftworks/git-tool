@@ -246,8 +246,8 @@ mod tests {
             "the output should contain the selected shell"
         );
         assert!(
-            console.to_string().contains("alias gt="),
-            "the output should contain the alias command"
+            console.to_string().contains("shell-init zsh"),
+            "the output should contain the command which loads the shell integration"
         );
     }
 }
