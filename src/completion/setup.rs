@@ -119,6 +119,40 @@ export GITTOOL_WRAPPER=$$
     )
 }
 
+/// PowerShell removes the first unquoted `--` from the arguments it gives a
+/// function, which would turn `gt o -- make` into `gt o make`. This finds where
+/// the `--` was written on the command line and, when it has gone missing,
+/// leaves a corrected copy of the arguments in `$arguments` (`$null` otherwise,
+/// since `@args` is the more faithful of the two when nothing was removed).
+const POWERSHELL_ARGUMENTS: &str = r#"    $arguments = $null
+    try {
+        $name = $MyInvocation.InvocationName
+        $column = $MyInvocation.OffsetInLine
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($MyInvocation.Line, [ref]$null, [ref]$null)
+        $call = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $name }, $true) |
+            Where-Object { $_.Extent.StartColumnNumber -eq $column } |
+            Select-Object -First 1
+        if ($call) {
+            $index = 0
+            foreach ($element in @($call.CommandElements | Select-Object -Skip 1)) {
+                if ($element.Extent.Text -eq '--') {
+                    if ($index -ge $args.Count -or $args[$index] -ne '--') {
+                        $restored = [System.Collections.ArrayList]@($args)
+                        $restored.Insert($index, '--')
+                        $arguments = $restored.ToArray()
+                    }
+                    break
+                }
+                # Elements which may not be exactly one argument end the search.
+                if ($element -is [System.Management.Automation.Language.CommandParameterAst] -and $element.Argument) { break }
+                if ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) { break }
+                $index++
+            }
+        }
+    } catch {
+        $arguments = $null
+    }"#;
+
 struct PowerShell;
 impl Shell for PowerShell {
     fn name(&self) -> &'static str {
@@ -141,11 +175,12 @@ impl Shell for PowerShell {
                 r#"
 Remove-Item Alias:gt -Force -ErrorAction Ignore
 function global:gt {{
+{POWERSHELL_ARGUMENTS}
     $handoff = Join-Path {dir} "$PID.$([guid]::NewGuid().ToString('N'))"
     $code = 0
     try {{
         $env:GITTOOL_HANDOFF = $handoff
-        & {quoted_app} @args
+        if ($null -ne $arguments) {{ & {quoted_app} @arguments }} else {{ & {quoted_app} @args }}
         $code = $LASTEXITCODE
         if (Test-Path -LiteralPath $handoff) {{
             foreach ($line in Get-Content -LiteralPath $handoff -Encoding UTF8) {{
@@ -168,7 +203,8 @@ $env:GITTOOL_WRAPPER = "$PID"
                 r#"
 Remove-Item Alias:gt -Force -ErrorAction Ignore
 function global:gt {{
-    & {quoted_app} @args
+{POWERSHELL_ARGUMENTS}
+    if ($null -ne $arguments) {{ & {quoted_app} @arguments }} else {{ & {quoted_app} @args }}
 }}
 "#
             ),
@@ -433,6 +469,136 @@ mod tests {
         assert!(
             !script.contains("GITTOOL_HANDOFF") && !script.contains("GITTOOL_WRAPPER"),
             "the {name} function must not offer a channel it has no safe place for"
+        );
+    }
+
+    /// Runs `script` in PowerShell after loading the initialization script
+    /// generated for it, with a stand-in for the Git-Tool binary which asks for
+    /// its first argument as the new directory (when one is given) and exits
+    /// with its second. Returns what the script printed and the arguments the
+    /// stand-in was last run with.
+    fn run_in_powershell(
+        program: &str,
+        temp: &std::path::Path,
+        script: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let installed = std::process::Command::new(program)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+            .output()
+            .is_ok();
+        if !installed {
+            eprintln!("skipping: {program} is not installed");
+            return None;
+        }
+
+        // A name which needs quoting, to prove that the script quotes it.
+        let app = temp.join("git tool's stand-in.ps1");
+        std::fs::write(
+            &app,
+            r#"[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'args.txt'), ($args -join "`n"))
+if ($args[0] -and $env:GITTOOL_HANDOFF) { [IO.File]::WriteAllText($env:GITTOOL_HANDOFF, "cd`t$($args[0])`n") }
+$code = 0
+$null = [int]::TryParse("$($args[1])", [ref]$code)
+exit $code
+"#,
+        )
+        .unwrap();
+
+        let handoff_dir = temp.join("hand off");
+        std::fs::create_dir_all(&handoff_dir).unwrap();
+
+        let init = shell("powershell").long_init(&ShellInit {
+            app: app.to_string_lossy().into_owned(),
+            session_id: "session".into(),
+            handoff_dir: Some(handoff_dir),
+        });
+
+        let file = temp.join("session.ps1");
+        std::fs::write(&file, format!("{init}\n{script}\nexit 0\n")).unwrap();
+
+        let mut command = std::process::Command::new(program);
+        command.args(["-NoProfile", "-NonInteractive"]);
+        if cfg!(windows) {
+            command.args(["-ExecutionPolicy", "Bypass"]);
+        }
+        let output = command
+            .arg("-File")
+            .arg(&file)
+            .current_dir(temp)
+            .env_remove("GITTOOL_HANDOFF")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{program} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let args = std::fs::read_to_string(temp.join("args.txt")).unwrap_or_default();
+
+        Some((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            args.lines().map(String::from).collect(),
+        ))
+    }
+
+    #[rstest]
+    #[case::plain("pwsh", "3", &["3"])]
+    #[case::separator("pwsh", "3 -- --flag 'a b'", &["3", "--", "--flag", "a b"])]
+    #[case::quoted_separator("pwsh", "3 '--' x", &["3", "--", "x"])]
+    #[case::windows_powershell("powershell", "3 -- --flag 'a b'", &["3", "--", "--flag", "a b"])]
+    fn powershell_function_moves_the_shell_and_cleans_up(
+        #[case] program: &str,
+        #[case] arguments: &str,
+        #[case] received: &[&str],
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("a target with spaces");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("marker"), "").unwrap();
+
+        let script = format!(
+            "gt '{}' {arguments}\n\"code=$LASTEXITCODE\"\n\"moved=$(Test-Path -LiteralPath marker)\"\n\"left=$(@(Get-ChildItem -LiteralPath '{}').Count)\"",
+            target.display(),
+            temp.path().join("hand off").display()
+        );
+
+        let Some((output, args)) = run_in_powershell(program, temp.path(), &script) else {
+            return;
+        };
+        let lines: Vec<&str> = output.lines().map(str::trim).collect();
+
+        assert_eq!(
+            lines,
+            ["code=3", "moved=True", "left=0"],
+            "{program} should keep the exit code, move to the target and remove the hand-off file"
+        );
+        assert_eq!(
+            args[1..],
+            *received,
+            "{program} should pass every argument on, including the first `--`"
+        );
+    }
+
+    #[rstest]
+    #[case("pwsh")]
+    #[case("powershell")]
+    fn powershell_function_offers_completions(#[case] program: &str) {
+        let temp = tempfile::tempdir().unwrap();
+
+        let Some((_, args)) = run_in_powershell(
+            program,
+            temp.path(),
+            "$null = TabExpansion2 -inputScript 'gt o ' -cursorColumn 5",
+        ) else {
+            return;
+        };
+
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("complete"),
+            "{program} should ask Git-Tool to complete the arguments of `gt`"
         );
     }
 
