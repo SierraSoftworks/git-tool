@@ -237,9 +237,9 @@ To get the most out of Git-Tool (including adding the `gt` alias), you'll need t
 to your fish config, which is run whenever you start a new terminal session.
 
 ```bash
-# ~/config.fish
+# ~/.config/fish/config.fish
 alias gt="git-tool"
-complete -f -c git-tool -a "(git-tool complete)"
+git-tool shell-init fish | source
 ```
 
 
