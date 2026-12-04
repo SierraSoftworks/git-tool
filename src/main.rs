@@ -56,7 +56,11 @@ async fn host(
     session: &TelemetrySession,
     session_id: &str,
 ) -> Result<i32, human_errors::Error> {
-    let matches = match app.clone().try_get_matches() {
+    // A `--` given to a launch command is marked before clap sees it, since clap
+    // would otherwise swallow it without telling us where the command started.
+    let args = git_tool::completion::mark_separators(&app, std::env::args_os());
+
+    let matches = match app.clone().try_get_matches_from(args) {
         Ok(matches) => {
             if let Some(context) = matches.get_one::<String>("trace-context") {
                 load_trace_context(&Span::current(), context);

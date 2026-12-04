@@ -37,7 +37,7 @@ impl Task for GitWorktree {
             // ignored. Let the user know rather than silently doing nothing.
             if self.base.is_some() {
                 writeln!(
-                    core.output(),
+                    core.error_output(),
                     "Warning: ignoring '--base' because the branch '{}' already exists.",
                     self.branch
                 )

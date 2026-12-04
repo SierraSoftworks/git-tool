@@ -1,7 +1,7 @@
 use super::*;
+use crate::completion::launch_args;
 use crate::engine::Repo;
-use crate::{engine::features, tasks::*};
-use clap::Arg;
+use crate::tasks::*;
 use tracing_batteries::prelude::*;
 
 pub struct NewCommand;
@@ -18,19 +18,16 @@ impl CommandRunnable for NewCommand {
             .version("1.0")
             .about("creates a new repository")
             .visible_aliases(["n", "create"])
-            .long_about("Creates a new repository with the provided name.
+            .long_about("Creates a new repository with the provided name and takes you to it. With Git-Tool's shell integration loaded (see `git-tool shell-init`), your shell is moved into the new repository once it has been created.
 
-You may also provide an application to open the repository with once it has been created, along with any number of KEY=VALUE tokens to override environment variables for that application (for example `gt new my/repo shell FOO=bar`). Providing an application implies `--open`.")
-            .arg(
-                Arg::new("args")
-                    .help("The repository to create, an optional app to open it with, and any KEY=VALUE environment overrides (in any order).")
-                    .action(clap::ArgAction::Append),
-            )
+Anything you add after the repository's name is run as a command within it instead, leaving your shell where it was: either an application from your configuration file (`gt new my/repo code`) or any other program along with its arguments. Options for Git-Tool itself must come before the repository's name, and KEY=VALUE tokens placed before the command set environment variables for it.")
+            .arg(launch_args("The repository to create, followed by an optional command to run within it."))
             .arg(
                 Arg::new("open")
                     .long("open")
                     .short('o')
-                    .help("opens the repository in your default application after it is created.")
+                    .help("accepted for compatibility: new repositories are always opened.")
+                    .hide(true)
                     .action(clap::ArgAction::SetTrue),
             )
             .arg(
@@ -72,7 +69,7 @@ You may also provide an application to open the repository with once it has been
         let repo = &parsed.target;
 
         if repo.valid() {
-            return Ok(0);
+            return parsed.launch(core, repo).await;
         }
 
         let tasks = if let Some(from_repo) = matches.get_one::<String>("from") {
@@ -114,24 +111,11 @@ You may also provide an application to open the repository with once it has been
 
         tasks.apply_repo(core, repo).await?;
 
-        // Naming an application is a shorthand for `--open`: if the user told us
-        // what to launch, they clearly want the repository opened.
-        let should_open = parsed.app.is_some()
-            || matches.get_flag("open")
-            || core.config().get_features().has(features::OPEN_NEW_REPO);
-
-        if should_open {
-            let app = parsed.launch_app(core)?;
-            let status = core.launcher().run(&app, repo).await?;
-            return Ok(status);
-        }
-
-        Ok(0)
+        parsed.launch(core, repo).await
     }
 
     #[tracing::instrument(name = "gt complete -- gt new", skip(self, core, completer, _matches))]
     async fn complete(&self, core: &Core, completer: &Completer, _matches: &ArgMatches) {
-        completer.offer("--open");
         completer.offer("--no-create-remote");
         completer.offer("--from");
 
@@ -165,6 +149,13 @@ mod tests {
     use rstest::rstest;
     use tempfile::tempdir;
 
+    /// A launcher standing in for a shell with Git-Tool's integration loaded,
+    /// which must be asked to move into the new repository exactly once.
+    fn shell_integration(mock: &mut crate::engine::MockLauncher) {
+        mock.expect_hand_off().once().returning(|_| Ok(true));
+        mock.expect_run().never();
+    }
+
     #[tokio::test]
     async fn run_partial() {
         let cmd = NewCommand {};
@@ -187,6 +178,7 @@ mod tests {
             .with_mock_http_client(online::service::github::mocks::get_repo_not_exists(
                 "test/new-repo-partial",
             ))
+            .with_mock_launcher(shell_integration)
             .build();
 
         let repo: Repo = core.resolve("gh:test/new-repo-partial").unwrap();
@@ -218,6 +210,7 @@ mod tests {
             .with_mock_http_client(online::service::github::mocks::get_repo_not_exists(
                 "test/new-repo-full",
             ))
+            .with_mock_launcher(shell_integration)
             .build();
 
         let repo: Repo = core.resolve("gh:test/new-repo-full").unwrap();
@@ -232,16 +225,16 @@ mod tests {
     async fn run_with_env_override() {
         let cmd = NewCommand {};
 
-        // An app token implies `--open`; the KEY=VALUE token becomes a literal
-        // override on the launched app. `-R`/`-E` keep the creation local so the
-        // test doesn't touch the network.
+        // A command after the repository is run within it; the KEY=VALUE token
+        // before it becomes a literal override. `-R`/`-E` keep the creation local
+        // so the test doesn't touch the network.
         let args = cmd.app().get_matches_from(vec![
             "new",
-            "test/env-repo",
-            "test-app",
-            "FOO=bar",
             "-R",
             "-E",
+            "FOO=bar",
+            "test/env-repo",
+            "test-app",
         ]);
 
         let temp = tempfile::tempdir().unwrap();
@@ -268,6 +261,7 @@ apps:
                     .returning(move |_| Ok(Repo::new("gh:test/env-repo", repo_path.clone())));
             })
             .with_mock_launcher(|mock| {
+                mock.expect_hand_off().never();
                 mock.expect_run()
                     .once()
                     .withf(|app, _| {
@@ -309,7 +303,7 @@ apps:
 
         let args = cmd
             .app()
-            .get_matches_from(vec!["new", target_repo, "--fork", source_repo]);
+            .get_matches_from(vec!["new", "--fork", source_repo, target_repo]);
 
         let temp = tempdir().unwrap();
         let temp_path = temp.path().to_path_buf();
@@ -349,6 +343,7 @@ apps:
                         Ok(Repo::new("gh:git-fixtures/empty", full_target_path.clone()))
                     });
             })
+            .with_mock_launcher(shell_integration)
             .build();
 
         let repo: Repo = core.resolve(target_repo).unwrap();

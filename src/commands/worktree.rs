@@ -1,9 +1,9 @@
 use super::*;
+use crate::completion::launch_args;
 use crate::engine::{Branch, Repo, Resolver, Target, Worktree};
 use crate::errors::HumanErrorResultExt;
 use crate::git;
 use crate::tasks::*;
-use clap::Arg;
 use human_errors::ResultExt;
 use itertools::Itertools;
 use tracing_batteries::prelude::*;
@@ -19,17 +19,17 @@ impl CommandRunnable for WorktreeCommand {
 
     fn app(&self) -> clap::Command {
         clap::Command::new(self.name())
-            .version("1.0")
+            .version("2.0")
             .visible_aliases(["w", "wt"])
-            .about("opens a git worktree for a branch using an application defined in your config")
-            .long_about("This command prepares a git worktree for the specified branch of the current repository and launches an application within it. It behaves like a combination of the `switch` and `open` commands: run it from within a repository to operate on the current repo (`gt w <branch> [app]`). The branch is given first, optionally followed by an application; running the command with no arguments lists the repository's existing worktrees.
+            .about("moves your shell into a git worktree for a branch, or runs a command within it")
+            .long_about("This command prepares a git worktree for the specified branch of the current repository and takes you to it. It behaves like a combination of the `switch` and `open` commands: run it from within a repository (or one of its worktrees) and, with Git-Tool's shell integration loaded (see `git-tool shell-init`), `gt wt <branch>` changes the directory of the shell you ran it from. Running the command with no arguments lists the repository's existing worktrees.
 
-You may also append any number of KEY=VALUE tokens to override environment variables for the launched application (for example `gt w <branch> shell FOO=bar`). These overrides apply only to the launched application and are applied verbatim, taking precedence over any environment configured for the app.
+Anything you add after the branch is run as a command within the worktree, leaving your shell where it was: either an application from your configuration file (`gt wt <branch> code`) or any other program along with its arguments (`gt wt <branch> cargo test`). Options for Git-Tool itself must come before the branch, and KEY=VALUE tokens placed before the command set environment variables for it. These overrides apply only to that command, never to the repository's worktree automation tasks.
 
-Worktrees are created within the worktree directory configured in your config file (defaulting to `$DEV_DIRECTORY/worktrees`). When the requested branch does not exist yet, it will be created (use `--no-create` to disable this). The branch a new worktree is based on can be controlled with `--base`.")
-            .arg(Arg::new("args")
-                    .help("The branch to open a worktree for, an optional app to launch, and any KEY=VALUE environment overrides (in any order).")
-                    .action(clap::ArgAction::Append))
+Worktrees are created within the worktree directory configured in your config file (defaulting to `$DEV_DIRECTORY/worktrees`). When the requested branch does not exist yet, it will be created (use `--no-create` to disable this). The branch a new worktree is based on can be controlled with `--base`.
+
+Use `--rm` to remove a worktree: `gt wt --rm <branch> <command>` removes it once the command exits, `gt wt --rm <branch>` removes it straight away, and `gt wt --rm` on its own removes the worktree you are in and takes you back to the repository. A worktree with uncommitted changes is never removed. Use `--path` to print the directory of an existing worktree for use in scripts.")
+            .arg(launch_args("The branch to open a worktree for, followed by an optional command to run within it."))
             .arg(Arg::new("no-create")
                     .short('N')
                     .long("no-create")
@@ -41,7 +41,12 @@ Worktrees are created within the worktree directory configured in your config fi
                     .action(clap::ArgAction::Set))
             .arg(Arg::new("rm")
                     .long("rm")
-                    .help("remove the worktree once the launched application exits.")
+                    .help("remove the worktree: once the command exits, or immediately when no command is given.")
+                    .action(clap::ArgAction::SetTrue))
+            .arg(Arg::new("path")
+                    .long("path")
+                    .help("print the path of the branch's existing worktree and do nothing else.")
+                    .conflicts_with_all(["rm", "base", "no-create"])
                     .action(clap::ArgAction::SetTrue))
     }
 
@@ -49,38 +54,19 @@ Worktrees are created within the worktree directory configured in your config fi
     async fn run(&self, core: &Core, matches: &ArgMatches) -> Result<i32, human_errors::Error> {
         let no_create = matches.get_flag("no-create");
         let base = matches.get_one::<String>("base");
-        let remove_after = matches.get_flag("rm");
+        let remove = matches.get_flag("rm");
+        let path_only = matches.get_flag("path");
 
         let repo: Repo = core.resolve(())?;
+        let has_args = matches.contains_id("args");
 
-        let args: Vec<&str> = matches
-            .get_many::<String>("args")
-            .map(|values| values.map(|s| s.as_str()).collect())
-            .unwrap_or_default();
+        if !has_args && remove {
+            let cwd = std::env::current_dir().to_human_error()?;
+            return self.remove_current(core, &repo, &cwd).await;
+        }
 
-        // Without any arguments we list the existing worktrees for the repository.
-        if args.is_empty() {
-            let worktrees = git::git_worktree_list(&repo.get_path()).await?;
-            let mut output = core.output();
-            // `git worktree list` always reports the primary working tree
-            // first, followed by each linked worktree, so we can rely on the
-            // ordering to label the primary checkout.
-            for (index, worktree) in worktrees.iter().enumerate() {
-                let label = match &worktree.branch {
-                    Some(branch) => branch.clone(),
-                    None => match &worktree.head {
-                        Some(head) => {
-                            format!("(detached HEAD {})", &head[..head.len().min(8)])
-                        }
-                        None => "(detached HEAD)".to_string(),
-                    },
-                };
-
-                let suffix = if index == 0 { " [primary]" } else { "" };
-                writeln!(output, "{label}{suffix}").to_human_error()?;
-            }
-
-            return Ok(0);
+        if !has_args && !path_only {
+            return self.list(core, &repo).await;
         }
 
         // A worktree always operates on an explicit branch, so there is no
@@ -89,13 +75,28 @@ Worktrees are created within the worktree directory configured in your config fi
         let parsed = crate::completion::parse::<Branch>(core, None, matches)?;
         let branch = &parsed.target;
 
-        // Overrides apply only to the launched application, never to the
-        // repository's worktree automation tasks.
-        let app = parsed.launch_app(core)?;
-
         // Resolve the branch to the worktree it maps to within this repository.
         let worktree: Worktree = core.resolve((&repo, branch))?;
         let worktree_path = worktree.path();
+
+        if path_only || (remove && parsed.command.is_none()) {
+            if !worktree.exists() {
+                return Err(human_errors::user(
+                    format!(
+                        "The branch '{branch}' does not have a worktree in '{}'.",
+                        worktree_path.display()
+                    ),
+                    &["Run `gt worktree` to list the worktrees which exist for this repository."],
+                ));
+            }
+
+            if path_only {
+                writeln!(core.output(), "{}", worktree_path.display()).to_human_error()?;
+                return Ok(0);
+            }
+
+            return self.remove(core, &repo, &worktree_path).await;
+        }
 
         sequence![GitWorktree {
             path: worktree_path.clone(),
@@ -107,7 +108,7 @@ Worktrees are created within the worktree directory configured in your config fi
         .await?;
 
         // Apply any worktree automation (symlinks and setup tasks) defined in the
-        // repository's 'git-tool.yml' file before launching the application. The
+        // repository's 'git-tool.yml' file before entering the worktree. The
         // configuration must be trusted before we run any of its tasks; if the
         // user declines we simply skip the automation and continue.
         if let Some(repo_config) = crate::engine::RepoConfig::for_repo(&repo)?
@@ -118,34 +119,24 @@ Worktrees are created within the worktree directory configured in your config fi
                 .await?;
         }
 
-        let result = core.launcher().run(&app, &worktree).await;
+        let result = parsed.launch(core, &worktree).await;
 
-        // When requested, remove the worktree now that the launched application has
-        // exited. We always attempt cleanup (even if the application failed), but we
-        // never force the removal: if there are uncommitted changes git will refuse
-        // to delete the worktree and we surface that to the user so they don't lose
-        // any work.
-        if remove_after {
-            let cleanup = git::git_worktree_remove(&repo.get_path(), &worktree_path).await;
+        // When requested, remove the worktree now that the command has exited. We
+        // always attempt cleanup (even if the command failed), but we never force
+        // the removal: if there are uncommitted changes git will refuse to delete
+        // the worktree and we surface that to the user so they don't lose any work.
+        if remove {
+            let cleanup = remove_worktree(&repo, &worktree_path).await;
 
-            // Surface the application's failure first, since that's the user's
+            // Surface the command's failure first, since that's the user's
             // primary concern, before reporting any cleanup problems.
             let status = result?;
-
-            cleanup.wrap_user_err(
-                format!(
-                    "Git-Tool could not remove the worktree at '{}' because it still contains changes which haven't been committed.",
-                    worktree_path.display()
-                ),
-                &[
-                    "Commit or discard your changes within the worktree and then remove it manually with 'git-tool prune'.",
-                ],
-            )?;
+            cleanup?;
 
             return Ok(status);
         }
 
-        Ok(result?)
+        result
     }
 
     #[tracing::instrument(
@@ -168,6 +159,93 @@ Worktrees are created within the worktree directory configured in your config fi
 }
 
 impl WorktreeCommand {
+    /// Lists the repository's worktrees, one branch per line.
+    async fn list(&self, core: &Core, repo: &Repo) -> Result<i32, human_errors::Error> {
+        let worktrees = git::git_worktree_list(&repo.get_path()).await?;
+        let mut output = core.output();
+        // `git worktree list` always reports the primary working tree
+        // first, followed by each linked worktree, so we can rely on the
+        // ordering to label the primary checkout.
+        for (index, worktree) in worktrees.iter().enumerate() {
+            let label = match &worktree.branch {
+                Some(branch) => branch.clone(),
+                None => match &worktree.head {
+                    Some(head) => {
+                        format!("(detached HEAD {})", &head[..head.len().min(8)])
+                    }
+                    None => "(detached HEAD)".to_string(),
+                },
+            };
+
+            let suffix = if index == 0 { " [primary]" } else { "" };
+            writeln!(output, "{label}{suffix}").to_human_error()?;
+        }
+
+        Ok(0)
+    }
+
+    /// Removes the worktree which contains `cwd` and takes the user's shell back
+    /// to the repository it belonged to.
+    async fn remove_current(
+        &self,
+        core: &Core,
+        repo: &Repo,
+        cwd: &std::path::Path,
+    ) -> Result<i32, human_errors::Error> {
+        match git::WorkingTree::containing(cwd) {
+            Some(tree) if tree.is_linked() => self.remove_from(core, repo, &tree.root, cwd).await,
+            _ => Err(human_errors::user(
+                "You are not inside a worktree, so there is nothing for `--rm` to remove.",
+                &[
+                    "Name the branch whose worktree you want to remove: `gt worktree --rm <branch>`.",
+                    "Run `gt worktree` to list the worktrees which exist for this repository.",
+                ],
+            )),
+        }
+    }
+
+    /// Removes the worktree at `worktree`, taking the user's shell back to the
+    /// repository when it is currently inside the worktree.
+    async fn remove(
+        &self,
+        core: &Core,
+        repo: &Repo,
+        worktree: &std::path::Path,
+    ) -> Result<i32, human_errors::Error> {
+        let cwd = std::env::current_dir().to_human_error()?;
+        self.remove_from(core, repo, worktree, &cwd).await
+    }
+
+    async fn remove_from(
+        &self,
+        core: &Core,
+        repo: &Repo,
+        worktree: &std::path::Path,
+        cwd: &std::path::Path,
+    ) -> Result<i32, human_errors::Error> {
+        // Checked before the directory disappears: afterwards there is nothing
+        // left to compare the shell's location against.
+        let shell_is_inside = match (cwd.canonicalize(), worktree.canonicalize()) {
+            (Ok(cwd), Ok(worktree)) => cwd.starts_with(worktree),
+            _ => false,
+        };
+
+        remove_worktree(repo, worktree).await?;
+
+        // The shell is now standing in a directory which no longer exists. Only
+        // the shell can move itself, so without the integration we can do no
+        // more than say where to go.
+        if shell_is_inside && !core.launcher().hand_off(repo)? {
+            let _ = writeln!(
+                core.error_output(),
+                "The worktree you were in has been removed. Run `cd {}` to return to the repository.",
+                repo.get_path().display()
+            );
+        }
+
+        Ok(0)
+    }
+
     /// Applies the worktree automation defined in a repository's 'git-tool.yml'
     /// configuration: it creates the requested symlinks from the worktree back to
     /// the original repository and then runs the configured setup tasks within the
@@ -196,7 +274,7 @@ impl WorktreeCommand {
 
             if !original.exists() {
                 writeln!(
-                    core.output(),
+                    core.error_output(),
                     "Warning: skipping worktree symlink '{entry}' because it does not exist in the source repository."
                 )
                 .to_human_error()?;
@@ -205,7 +283,7 @@ impl WorktreeCommand {
 
             if let Err(err) = crate::fs::create_link(&original, &link) {
                 writeln!(
-                    core.output(),
+                    core.error_output(),
                     "Warning: could not create worktree symlink '{entry}': {}",
                     err.message()
                 )
@@ -219,7 +297,7 @@ impl WorktreeCommand {
                     let app = task.to_app(task_name);
                     if let Err(err) = core.launcher().run(&app, worktree_target).await {
                         writeln!(
-                            core.output(),
+                            core.error_output(),
                             "Warning: worktree task '{task_name}' failed: {}",
                             err.message()
                         )
@@ -228,7 +306,7 @@ impl WorktreeCommand {
                 }
                 None => {
                     writeln!(
-                        core.output(),
+                        core.error_output(),
                         "Warning: worktree task '{task_name}' is not defined in the repository configuration."
                     )
                     .to_human_error()?;
@@ -238,6 +316,27 @@ impl WorktreeCommand {
 
         Ok(())
     }
+}
+
+/// Asks git to remove a worktree. The removal is never forced: git refuses to
+/// delete a worktree which holds uncommitted changes, and we pass that on so
+/// that no work is lost.
+async fn remove_worktree(
+    repo: &Repo,
+    worktree: &std::path::Path,
+) -> Result<(), human_errors::Error> {
+    git::git_worktree_remove(&repo.get_path(), worktree)
+        .await
+        .wrap_user_err(
+            format!(
+                "Git-Tool could not remove the worktree at '{}'. This usually means that it still contains changes which haven't been committed.",
+                worktree.display()
+            ),
+            &[
+                "Commit or discard your changes within the worktree and then try again.",
+                "If your shell (or another program) is inside the worktree on Windows, leave it first with `gt ..`.",
+            ],
+        )
 }
 
 #[cfg(test)]
@@ -335,305 +434,310 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn run_in_repo_creates_worktree() {
-        let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
+    /// A real git repository with one commit, returned as the current
+    /// repository by the resolver, with worktrees placed under the same
+    /// temporary directory.
+    struct Fixture {
+        temp: tempfile::TempDir,
+        repo: Repo,
+        console: std::sync::Arc<crate::console::MockConsoleProvider>,
+        core: Core,
+    }
 
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder().with_config(cfg);
-        let (core, repo) = setup_current_repo(core, &temp).await;
+    impl Fixture {
+        async fn new(launcher: impl FnMut(&mut MockLauncher)) -> Self {
+            let temp = tempdir().unwrap();
+            let console = crate::console::mock();
 
-        let expected_path = temp
-            .path()
-            .join("worktrees")
-            .join(Worktree::dir_name(&repo, &"feature/test".parse().unwrap()));
-        let expected_for_assert = expected_path.clone();
+            let core = Core::builder()
+                .with_config(Config::for_dev_directory(temp.path()))
+                .with_console(console.clone());
+            let (core, repo) = setup_current_repo(core, &temp).await;
+            let core = core.with_mock_launcher(launcher).build();
 
-        let core = core
-            .with_mock_launcher(move |mock| {
-                let expected_path = expected_path.clone();
-                mock.expect_run()
-                    .withf(move |app, target| {
-                        app.get_name() == "shell" && target.get_path() == expected_path
-                    })
-                    .returning(|_, _| Box::pin(async { Ok(7) }));
-            })
-            .build();
+            sequence!(GitInit {}, GitCheckout { branch: "main" })
+                .apply_repo(&core, &repo)
+                .await
+                .unwrap();
+            commit_initial(&repo).await;
 
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
-            .await
-            .unwrap();
-        commit_initial(&repo).await;
+            Self {
+                temp,
+                repo,
+                console,
+                core,
+            }
+        }
 
-        let args = cmd.app().get_matches_from(vec!["worktree", "feature/test"]);
-        let status = cmd.run(&core, &args).await.unwrap();
+        /// The directory in which the worktree for `branch` belongs.
+        fn worktree(&self, branch: &str) -> std::path::PathBuf {
+            worktree_path(self.temp.path(), branch)
+        }
 
-        assert_eq!(status, 7, "the launcher status code should be forwarded");
-        assert!(
-            expected_for_assert.join(".git").exists(),
-            "the worktree should have been created"
+        async fn run(&self, line: &[&str]) -> Result<i32, human_errors::Error> {
+            let cmd = WorktreeCommand {};
+            let args = cmd
+                .app()
+                .get_matches_from(std::iter::once("worktree").chain(line.iter().copied()));
+            cmd.run(&self.core, &args).await
+        }
+    }
+
+    fn worktree_path(temp: &std::path::Path, branch: &str) -> std::path::PathBuf {
+        let repo = Repo::new(
+            "gh:sierrasoftworks/test-worktree-command",
+            temp.join("repo"),
         );
+
+        temp.join("worktrees")
+            .join(Worktree::dir_name(&repo, &branch.parse().unwrap()))
+    }
+
+    /// A launcher standing in for a shell with Git-Tool's integration loaded.
+    fn shell_integration(mock: &mut MockLauncher) {
+        mock.expect_hand_off().returning(|_| Ok(true));
+    }
+
+    #[tokio::test]
+    async fn moves_the_shell_into_a_new_worktree() {
+        let handed_off = std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        let fixture = Fixture::new(|mock| {
+            let handed_off = handed_off.clone();
+            mock.expect_hand_off().once().returning(move |target| {
+                *handed_off.lock().unwrap() = Some(target.get_path());
+                Ok(true)
+            });
+            mock.expect_run().never();
+        })
+        .await;
+
+        let status = fixture.run(&["feature/test"]).await.unwrap();
+        let expected = fixture.worktree("feature/test");
+
+        assert_eq!(status, 0);
+        assert_eq!(handed_off.lock().unwrap().as_ref(), Some(&expected));
         assert_eq!(
-            git::git_current_branch(&expected_for_assert).await.unwrap(),
-            "feature/test"
+            git::git_current_branch(&expected).await.unwrap(),
+            "feature/test",
+            "the worktree should have been created for the branch"
         );
     }
 
     #[tokio::test]
-    async fn run_in_repo_applies_env_override() {
-        let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
+    async fn runs_a_command_in_the_worktree() {
+        let fixture = Fixture::new(|mock| {
+            mock.expect_hand_off().never();
+            mock.expect_run()
+                .once()
+                .withf(|app, target| {
+                    app.get_name() == "shell"
+                        && app.get_extra_args() == ["-l"]
+                        && app
+                            .get_overrides()
+                            .contains(&("FOO".to_string(), "bar".to_string()))
+                        && target.get_path().join(".git").exists()
+                })
+                .returning(|_, _| Box::pin(async { Ok(7) }));
+        })
+        .await;
 
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder().with_config(cfg);
-        let (core, repo) = setup_current_repo(core, &temp).await;
-
-        let expected_path = temp
-            .path()
-            .join("worktrees")
-            .join(Worktree::dir_name(&repo, &"feature/env".parse().unwrap()));
-
-        let core = core
-            .with_mock_launcher(move |mock| {
-                let expected_path = expected_path.clone();
-                mock.expect_run()
-                    .withf(move |app, target| {
-                        app.get_name() == "shell"
-                            && target.get_path() == expected_path
-                            && app
-                                .get_overrides()
-                                .contains(&("FOO".to_string(), "bar".to_string()))
-                    })
-                    .returning(|_, _| Box::pin(async { Ok(0) }));
-            })
-            .build();
-
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
+        // `shell` is an app in the default configuration.
+        let status = fixture
+            .run(&["FOO=bar", "feature/env", "shell", "-l"])
             .await
             .unwrap();
-        commit_initial(&repo).await;
 
-        // `shell` is the default app; the branch is given first, then the app,
-        // then the environment override.
-        let args = cmd
-            .app()
-            .get_matches_from(vec!["worktree", "feature/env", "shell", "FOO=bar"]);
-        cmd.run(&core, &args).await.unwrap();
+        assert_eq!(status, 7, "the command's status code should be forwarded");
+        assert!(fixture.worktree("feature/env").exists());
     }
 
     #[tokio::test]
-    async fn run_in_repo_removes_worktree_after_exit() {
-        let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
+    async fn rm_with_a_command_removes_the_worktree_when_it_exits() {
+        let fixture = Fixture::new(|mock| {
+            mock.expect_run()
+                // The worktree must still exist while the command runs.
+                .withf(|_, target| target.get_path().join(".git").exists())
+                .returning(|_, _| Box::pin(async { Ok(0) }));
+        })
+        .await;
 
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder().with_config(cfg);
-        let (core, repo) = setup_current_repo(core, &temp).await;
-
-        let expected_path = temp
-            .path()
-            .join("worktrees")
-            .join(Worktree::dir_name(&repo, &"feature/test".parse().unwrap()));
-        let expected_for_assert = expected_path.clone();
-
-        let core = core
-            .with_mock_launcher(move |mock| {
-                let expected_path = expected_path.clone();
-                mock.expect_run()
-                    .withf(move |app, target| {
-                        // The worktree must still exist while the application runs.
-                        app.get_name() == "shell"
-                            && target.get_path() == expected_path
-                            && expected_path.join(".git").exists()
-                    })
-                    .returning(|_, _| Box::pin(async { Ok(0) }));
-            })
-            .build();
-
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
+        let status = fixture
+            .run(&["--rm", "feature/test", "shell"])
             .await
             .unwrap();
-        commit_initial(&repo).await;
 
-        let args = cmd
-            .app()
-            .get_matches_from(vec!["worktree", "feature/test", "--rm"]);
-        let status = cmd.run(&core, &args).await.unwrap();
-
-        assert_eq!(status, 0, "the launcher status code should be forwarded");
+        assert_eq!(status, 0, "the command's status code should be forwarded");
         assert!(
-            !expected_for_assert.exists(),
-            "the worktree should have been removed after the application exited"
+            !fixture.worktree("feature/test").exists(),
+            "the worktree should have been removed after the command exited"
         );
     }
 
     #[tokio::test]
-    async fn run_with_rm_cleans_up_after_launcher_failure() {
-        let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
+    async fn rm_with_a_command_cleans_up_after_a_failure() {
+        let fixture = Fixture::new(|mock| {
+            mock.expect_run().returning(|_, _| {
+                Box::pin(async {
+                    Err(human_errors::user(
+                        "The application exited with an error.",
+                        &["Try running the command again."],
+                    ))
+                })
+            });
+        })
+        .await;
 
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder().with_config(cfg);
-        let (core, repo) = setup_current_repo(core, &temp).await;
-
-        let expected_path = temp
-            .path()
-            .join("worktrees")
-            .join(Worktree::dir_name(&repo, &"feature/boom".parse().unwrap()));
-        let expected_for_assert = expected_path.clone();
-
-        let core = core
-            .with_mock_launcher(|mock| {
-                mock.expect_run().returning(|_, _| {
-                    Box::pin(async {
-                        Err(human_errors::user(
-                            "The application exited with an error.",
-                            &["Try running the command again."],
-                        ))
-                    })
-                });
-            })
-            .build();
-
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
+        fixture
+            .run(&["--rm", "feature/boom", "shell"])
             .await
-            .unwrap();
-        commit_initial(&repo).await;
-
-        let args = cmd
-            .app()
-            .get_matches_from(vec!["worktree", "feature/boom", "--rm"]);
-        cmd.run(&core, &args)
-            .await
-            .expect_err("the launcher error should be surfaced to the caller");
+            .expect_err("the command's error should be surfaced to the caller");
 
         assert!(
-            !expected_for_assert.exists(),
-            "the worktree should still be cleaned up even when the application fails"
+            !fixture.worktree("feature/boom").exists(),
+            "the worktree should still be cleaned up even when the command fails"
         );
     }
 
     #[tokio::test]
-    async fn run_with_rm_preserves_dirty_worktree() {
-        let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
+    async fn rm_preserves_a_dirty_worktree() {
+        let fixture = Fixture::new(shell_integration).await;
+        let worktree = fixture.worktree("feature/dirty");
 
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder().with_config(cfg);
-        let (core, repo) = setup_current_repo(core, &temp).await;
+        fixture.run(&["feature/dirty"]).await.unwrap();
+        // Leave an uncommitted file behind so that removal (without --force) must
+        // refuse to delete the worktree.
+        std::fs::write(worktree.join("uncommitted.txt"), "work in progress").unwrap();
 
-        let expected_path = temp
-            .path()
-            .join("worktrees")
-            .join(Worktree::dir_name(&repo, &"feature/dirty".parse().unwrap()));
-        let expected_for_assert = expected_path.clone();
-
-        let core = core
-            .with_mock_launcher(move |mock| {
-                let expected_path = expected_path.clone();
-                mock.expect_run().returning(move |_, _| {
-                    // Leave an uncommitted file behind so that removal (without
-                    // --force) must refuse to delete the worktree.
-                    std::fs::write(expected_path.join("uncommitted.txt"), "work in progress")
-                        .unwrap();
-                    Box::pin(async { Ok(0) })
-                });
-            })
-            .build();
-
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
-            .await
-            .unwrap();
-        commit_initial(&repo).await;
-
-        let args = cmd
-            .app()
-            .get_matches_from(vec!["worktree", "feature/dirty", "--rm"]);
-        cmd.run(&core, &args)
+        fixture
+            .run(&["--rm", "feature/dirty"])
             .await
             .expect_err("removal should fail when the worktree has uncommitted changes");
 
         assert!(
-            expected_for_assert.exists(),
+            worktree.exists(),
             "the worktree must be preserved so the user does not lose their uncommitted work"
         );
     }
 
     #[tokio::test]
-    async fn warns_when_base_ignored_for_existing_branch() {
+    async fn rm_without_a_command_removes_the_worktree_immediately() {
+        let fixture = Fixture::new(|mock| {
+            // Once to enter the new worktree; the shell running the tests is not
+            // inside it, so removing it does not need to move anything.
+            mock.expect_hand_off().once().returning(|_| Ok(true));
+            mock.expect_run().never();
+        })
+        .await;
+
+        fixture.run(&["feature/done"]).await.unwrap();
+        assert!(fixture.worktree("feature/done").exists());
+
+        fixture.run(&["--rm", "feature/done"]).await.unwrap();
+        assert!(!fixture.worktree("feature/done").exists());
+
+        fixture
+            .run(&["--rm", "feature/done"])
+            .await
+            .expect_err("there is no longer a worktree to remove");
+    }
+
+    #[tokio::test]
+    async fn rm_of_the_current_worktree_returns_to_the_repository() {
+        let handed_off = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let fixture = Fixture::new(|mock| {
+            let handed_off = handed_off.clone();
+            mock.expect_hand_off().returning(move |target| {
+                handed_off.lock().unwrap().push(target.get_path());
+                Ok(true)
+            });
+        })
+        .await;
+
+        fixture.run(&["feature/here"]).await.unwrap();
+        let worktree = fixture.worktree("feature/here");
+        std::fs::create_dir(worktree.join("nested")).unwrap();
+        // An empty directory is not a change as far as git is concerned.
+
         let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
-        let console = crate::console::mock();
-
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder()
-            .with_config(cfg)
-            .with_console(console.clone());
-        let (core, repo) = setup_current_repo(core, &temp).await;
-
-        let core = core
-            .with_mock_launcher(|mock| {
-                mock.expect_run()
-                    .returning(|_, _| Box::pin(async { Ok(0) }));
-            })
-            .build();
-
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
+        cmd.remove_current(&fixture.core, &fixture.repo, &worktree.join("nested"))
             .await
             .unwrap();
-        commit_initial(&repo).await;
+
+        assert!(!worktree.exists(), "the worktree should have been removed");
+        assert_eq!(
+            handed_off.lock().unwrap().last(),
+            Some(&fixture.repo.get_path()),
+            "the shell should be sent back to the repository"
+        );
+
+        cmd.remove_current(&fixture.core, &fixture.repo, &fixture.repo.get_path())
+            .await
+            .expect_err("the primary checkout is not a worktree which can be removed");
+    }
+
+    #[tokio::test]
+    async fn path_prints_an_existing_worktree_and_nothing_else() {
+        let fixture = Fixture::new(|mock| {
+            mock.expect_hand_off().once().returning(|_| Ok(true));
+            mock.expect_run().never();
+        })
+        .await;
+
+        fixture
+            .run(&["--path", "feature/missing"])
+            .await
+            .expect_err("a worktree which does not exist has no path to print");
+        assert!(
+            !fixture.worktree("feature/missing").exists(),
+            "looking up a path must never create the worktree"
+        );
+
+        fixture.run(&["feature/present"]).await.unwrap();
+        fixture.run(&["--path", "feature/present"]).await.unwrap();
+
+        assert_eq!(
+            fixture.console.to_string().trim(),
+            fixture.worktree("feature/present").display().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn warns_when_base_ignored_for_existing_branch() {
+        let fixture = Fixture::new(shell_integration).await;
 
         // Create a second branch that is not currently checked out, so that a
         // worktree can be created for it.
-        git::git_checkout(&repo.get_path(), "feature/existing")
+        git::git_checkout(&fixture.repo.get_path(), "feature/existing")
             .await
             .unwrap();
-        git::git_checkout(&repo.get_path(), "main").await.unwrap();
+        git::git_checkout(&fixture.repo.get_path(), "main")
+            .await
+            .unwrap();
 
         // 'feature/existing' already exists, so the requested --base should be
         // ignored and the user warned about it.
-        let args =
-            cmd.app()
-                .get_matches_from(vec!["worktree", "feature/existing", "--base", "develop"]);
-        cmd.run(&core, &args).await.unwrap();
+        fixture
+            .run(&["--base", "develop", "feature/existing"])
+            .await
+            .unwrap();
 
         assert!(
-            console.to_string().contains("ignoring '--base'"),
+            fixture.console.errors().contains("ignoring '--base'"),
             "a warning should be printed when --base is ignored for an existing branch"
         );
     }
 
     #[tokio::test]
-    async fn run_in_repo_lists_worktrees() {
-        let cmd = WorktreeCommand {};
-        let temp = tempdir().unwrap();
-        let console = crate::console::mock();
+    async fn lists_worktrees_when_run_without_arguments() {
+        let fixture = Fixture::new(|_| {}).await;
 
-        let cfg = Config::for_dev_directory(temp.path());
-        let core = Core::builder()
-            .with_config(cfg)
-            .with_console(console.clone());
-        let (core, repo) = setup_current_repo(core, &temp).await;
-        let core = core.build();
+        let status = fixture.run(&[]).await.unwrap();
 
-        sequence!(GitInit {}, GitCheckout { branch: "main" })
-            .apply_repo(&core, &repo)
-            .await
-            .unwrap();
-        commit_initial(&repo).await;
-
-        let args = cmd.app().get_matches_from(vec!["worktree"]);
-        let status = cmd.run(&core, &args).await.unwrap();
         assert_eq!(status, 0, "listing worktrees should succeed");
         assert!(
-            console.to_string().contains("[primary]"),
+            fixture.console.to_string().contains("[primary]"),
             "the primary worktree should be labelled in the listing"
         );
     }

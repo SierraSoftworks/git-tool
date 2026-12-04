@@ -1,11 +1,42 @@
 use std::env::args;
+use std::path::PathBuf;
 
-use crate::engine::Core;
+use crate::engine::{Core, handoff};
+
+/// Everything a shell's initialization script needs to know about the Git-Tool
+/// installation it is being generated for.
+pub struct ShellInit {
+    /// The command used to start Git-Tool (as it was typed to run `shell-init`).
+    pub app: String,
+    /// The telemetry session shared by every command run from the shell.
+    pub session_id: String,
+    /// The private directory in which the `gt` function places its hand-off
+    /// files (see [`handoff`]). When `None`, no such directory could be
+    /// prepared and the shell must not be given a hand-off channel.
+    pub handoff_dir: Option<PathBuf>,
+}
+
+impl ShellInit {
+    /// Describes the running Git-Tool, preparing its hand-off directory.
+    pub fn new(core: &Core) -> Self {
+        Self {
+            app: app_path(),
+            session_id: core.analytics().session_id().to_string(),
+            handoff_dir: handoff::prepare_directory(),
+        }
+    }
+}
 
 pub trait Shell {
     fn name(&self) -> &'static str;
+
+    /// The line a user's shell profile evaluates. It only fetches the full
+    /// script, so that an updated Git-Tool can change what the shell loads.
     fn short_init(&self) -> String;
-    fn long_init(&self, core: &Core) -> String;
+
+    /// The full initialization script: completions, the telemetry session and
+    /// the `gt` function, which lets Git-Tool change the shell's directory.
+    fn long_init(&self, init: &ShellInit) -> String;
 
     fn config_file(&self) -> &'static str;
     fn install(&self) -> String;
@@ -24,6 +55,70 @@ fn app_path() -> String {
     args().next().unwrap_or_else(|| "git-tool".to_string())
 }
 
+/// Quotes a value for bash and zsh: everything within single quotes is literal,
+/// and a single quote itself is written as `'\''`.
+fn posix_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Quotes a value for fish, where a backslash and a single quote are the only
+/// characters which need escaping within single quotes.
+fn fish_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"))
+}
+
+/// Quotes a value for PowerShell, where a single quote within single quotes is
+/// written twice.
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The `gt` function shared by bash and zsh.
+///
+/// The function names a file which does not exist yet and runs Git-Tool; when
+/// Git-Tool wants the shell to move it creates that file with a `cd<TAB>path`
+/// line in it, which the function applies and then removes. The line is only
+/// ever handed to `cd` as data: it is never evaluated.
+fn posix_wrapper(init: &ShellInit) -> String {
+    let app = posix_quote(&init.app);
+
+    // An alias would be expanded in place of the function, so it has to go.
+    let Some(dir) = &init.handoff_dir else {
+        return format!(
+            r#"
+unalias gt 2>/dev/null
+gt() {{
+    command {app} "$@"
+}}
+"#
+        );
+    };
+
+    let dir = posix_quote(&dir.to_string_lossy());
+
+    format!(
+        r#"
+unalias gt 2>/dev/null
+gt() {{
+    local handoff={dir}/$$.$RANDOM code verb arg
+    GITTOOL_HANDOFF="$handoff" command {app} "$@"
+    code=$?
+    if [ -f "$handoff" ]; then
+        while IFS=$'\t' read -r verb arg; do
+            case "$verb" in
+                cd) builtin cd -- "$arg" ;;
+            esac
+        done < "$handoff"
+        command rm -f -- "$handoff"
+    fi
+    return $code
+}}
+
+export GITTOOL_WRAPPER=$$
+"#
+    )
+}
+
 struct PowerShell;
 impl Shell for PowerShell {
     fn name(&self) -> &'static str {
@@ -35,9 +130,49 @@ impl Shell for PowerShell {
         format!(r#"Invoke-Expression (@(&"{app}" shell-init powershell --full) -join "`n")"#)
     }
 
-    fn long_init(&self, core: &Core) -> String {
-        let app = app_path();
-        let session_id = core.analytics().session_id();
+    fn long_init(&self, init: &ShellInit) -> String {
+        let app = &init.app;
+        let quoted_app = powershell_quote(&init.app);
+        let session_id = &init.session_id;
+
+        // Aliases outrank functions in PowerShell, so an existing one has to go.
+        let wrapper = match &init.handoff_dir {
+            Some(dir) => format!(
+                r#"
+Remove-Item Alias:gt -Force -ErrorAction Ignore
+function global:gt {{
+    $handoff = Join-Path {dir} "$PID.$([guid]::NewGuid().ToString('N'))"
+    $code = 0
+    try {{
+        $env:GITTOOL_HANDOFF = $handoff
+        & {quoted_app} @args
+        $code = $LASTEXITCODE
+        if (Test-Path -LiteralPath $handoff) {{
+            foreach ($line in Get-Content -LiteralPath $handoff -Encoding UTF8) {{
+                $verb, $arg = $line -split "`t", 2
+                if ($verb -eq 'cd') {{ Set-Location -LiteralPath $arg }}
+            }}
+        }}
+    }} finally {{
+        Remove-Item Env:GITTOOL_HANDOFF -ErrorAction Ignore
+        Remove-Item -LiteralPath $handoff -ErrorAction Ignore
+    }}
+    $global:LASTEXITCODE = $code
+}}
+
+$env:GITTOOL_WRAPPER = "$PID"
+"#,
+                dir = powershell_quote(&dir.to_string_lossy())
+            ),
+            None => format!(
+                r#"
+Remove-Item Alias:gt -Force -ErrorAction Ignore
+function global:gt {{
+    & {quoted_app} @args
+}}
+"#
+            ),
+        };
 
         format!(
             r#"
@@ -50,7 +185,7 @@ param([string]$commandName, [string]$wordToComplete, [int]$cursorPosition)
 }} -Native
 
 $env:GITTOOL_SESSION_ID = "{session_id}"
-"#
+{wrapper}"#
         )
     }
 
@@ -60,10 +195,7 @@ $env:GITTOOL_SESSION_ID = "{session_id}"
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"Invoke-Expression (&{app} shell-init powershell)
-New-Alias -Name gt -Value {app}"#
-        )
+        format!(r#"Invoke-Expression (&{app} shell-init powershell)"#)
     }
 }
 
@@ -87,9 +219,10 @@ fi
         )
     }
 
-    fn long_init(&self, core: &Core) -> String {
-        let app = app_path();
-        let session_id = core.analytics().session_id();
+    fn long_init(&self, init: &ShellInit) -> String {
+        let app = posix_quote(&init.app);
+        let session_id = &init.session_id;
+        let wrapper = posix_wrapper(init);
 
         format!(
             r#"
@@ -108,7 +241,7 @@ _gittool_bash_autocomplete() {{
 complete -F _gittool_bash_autocomplete gt git-tool
 
 export GITTOOL_SESSION_ID="{session_id}"
-"#
+{wrapper}"#
         )
     }
 
@@ -118,10 +251,7 @@ export GITTOOL_SESSION_ID="{session_id}"
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"eval "$({app} shell-init bash)"
-alias gt={app}"#
-        )
+        format!(r#"eval "$({app} shell-init bash)""#)
     }
 }
 
@@ -136,9 +266,10 @@ impl Shell for Zsh {
         format!(r#"source <("{app}" shell-init zsh --full)"#)
     }
 
-    fn long_init(&self, core: &Core) -> String {
-        let app = app_path();
-        let session_id = core.analytics().session_id();
+    fn long_init(&self, init: &ShellInit) -> String {
+        let app = posix_quote(&init.app);
+        let session_id = &init.session_id;
+        let wrapper = posix_wrapper(init);
 
         format!(
             r#"
@@ -147,11 +278,11 @@ _gittool_zsh_autocomplete() {{
 
     reply=( "${{(ps:\n:)completions}}" )
 }}
-    
-compctl -U -K _gittool_zsh_autocomplete git-tool
+
+compctl -U -K _gittool_zsh_autocomplete git-tool gt
 
 export GITTOOL_SESSION_ID="{session_id}"
-"#
+{wrapper}"#
         )
     }
 
@@ -161,10 +292,7 @@ export GITTOOL_SESSION_ID="{session_id}"
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"eval "$({app} shell-init zsh)"
-alias gt={app}"#
-        )
+        format!(r#"eval "$({app} shell-init zsh)""#)
     }
 }
 
@@ -179,13 +307,49 @@ impl Shell for Fish {
         format!(r#""{app}" shell-init fish --full | source"#)
     }
 
-    fn long_init(&self, core: &Core) -> String {
-        let app = app_path();
-        let session_id = core.analytics().session_id();
+    fn long_init(&self, init: &ShellInit) -> String {
+        let quoted_app = fish_quote(&init.app);
+        let session_id = &init.session_id;
+
+        // Defining the function replaces an existing `gt` alias, which fish
+        // implements as a function of the same name. `cd` is fish's own wrapper
+        // around the builtin, which keeps `cd -` and `prevd` working.
+        let wrapper = match &init.handoff_dir {
+            Some(dir) => format!(
+                r#"
+function gt --description 'Git-Tool'
+    set -l handoff {dir}/$fish_pid.(random)
+    env GITTOOL_HANDOFF=$handoff {quoted_app} $argv
+    set -l code $status
+    if test -f $handoff
+        while read -l -d \t verb arg
+            if test "$verb" = cd
+                cd $arg
+            end
+        end < $handoff
+        command rm -f -- $handoff
+    end
+    return $code
+end
+
+set -gx GITTOOL_WRAPPER $fish_pid
+"#,
+                dir = fish_quote(&dir.to_string_lossy())
+            ),
+            None => format!(
+                r#"
+function gt --description 'Git-Tool'
+    command {quoted_app} $argv
+end
+"#
+            ),
+        };
 
         format!(
             r#"set -gx GITTOOL_SESSION_ID "{session_id}"
-complete -f -c {app} -a "({app} complete (commandline -cp))""#
+complete -f -c {quoted_app} -a "({quoted_app} complete (commandline -cp))"
+complete -f -c gt -a "({quoted_app} complete (commandline -cp))"
+{wrapper}"#
         )
     }
 
@@ -195,16 +359,21 @@ complete -f -c {app} -a "({app} complete (commandline -cp))""#
 
     fn install(&self) -> String {
         let app = app_path();
-        format!(
-            r#"{app} shell-init fish | source
-alias gt={app}"#
-        )
+        format!(r#"{app} shell-init fish | source"#)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
+
+    fn shell(name: &str) -> Box<dyn Shell> {
+        get_shells()
+            .into_iter()
+            .find(|shell| shell.name() == name)
+            .expect("a supported shell")
+    }
 
     #[test]
     fn short_init_runs_the_full_init_through_the_app() {
@@ -226,10 +395,7 @@ mod tests {
 
     #[test]
     fn fish_setup_uses_fish_syntax_and_config() {
-        let fish = get_shells()
-            .into_iter()
-            .find(|shell| shell.name() == "fish")
-            .expect("fish should be a supported shell");
+        let fish = shell("fish");
 
         assert!(
             fish.config_file().ends_with("config.fish"),
@@ -239,5 +405,135 @@ mod tests {
             !fish.install().contains("$("),
             "command substitution with $() is not portable across fish versions"
         );
+    }
+
+    #[test]
+    fn setup_does_not_install_an_alias() {
+        for shell in get_shells() {
+            assert!(
+                !shell.install().to_lowercase().contains("alias"),
+                "an alias for gt would stand in front of the {} function",
+                shell.name()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case("powershell")]
+    #[case("bash")]
+    #[case("zsh")]
+    #[case("fish")]
+    fn no_hand_off_channel_without_a_private_directory(#[case] name: &str) {
+        let script = shell(name).long_init(&ShellInit {
+            app: "git-tool".into(),
+            session_id: "session".into(),
+            handoff_dir: None,
+        });
+
+        assert!(
+            !script.contains("GITTOOL_HANDOFF") && !script.contains("GITTOOL_WRAPPER"),
+            "the {name} function must not offer a channel it has no safe place for"
+        );
+    }
+
+    /// Runs `script` in a real shell after loading the initialization script
+    /// generated for it, with a stand-in for the Git-Tool binary which asks for
+    /// its first argument as the new directory (when one is given) and exits
+    /// with its second. Returns what the script printed.
+    #[cfg(unix)]
+    fn run_in_shell(name: &str, temp: &std::path::Path, script: &str) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let installed = std::process::Command::new(name)
+            .arg("-c")
+            .arg("exit 0")
+            .output()
+            .is_ok();
+        if !installed {
+            eprintln!("skipping: {name} is not installed");
+            return None;
+        }
+
+        // A name which needs quoting, to prove that the script quotes it.
+        let app = temp.join("git tool's stand-in");
+        std::fs::write(
+            &app,
+            "#!/bin/sh\nif [ -n \"$1\" ]; then printf 'cd\\t%s\\n' \"$1\" > \"$GITTOOL_HANDOFF\"; fi\nexit \"${2:-0}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handoff_dir = temp.join("hand off");
+        std::fs::create_dir_all(&handoff_dir).unwrap();
+        std::fs::set_permissions(&handoff_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let init = shell(name).long_init(&ShellInit {
+            app: app.to_string_lossy().into_owned(),
+            session_id: "session".into(),
+            handoff_dir: Some(handoff_dir),
+        });
+
+        let output = std::process::Command::new(name)
+            .arg("-c")
+            .arg(format!("{init}\n{script}"))
+            .current_dir(temp)
+            .env_remove("GITTOOL_HANDOFF")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[rstest]
+    #[case("bash")]
+    #[case("zsh")]
+    #[case("fish")]
+    #[cfg(unix)]
+    fn function_moves_the_shell_and_cleans_up(#[case] name: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_path = temp.path().canonicalize().unwrap();
+        let target = temp_path.join("a target with spaces");
+        std::fs::create_dir(&target).unwrap();
+
+        let script = format!(
+            "gt '{}' 3\necho \"code=$?\"\npwd\nls '{}' | wc -l",
+            target.display(),
+            temp_path.join("hand off").display()
+        )
+        // fish spells the exit status differently.
+        .replace("$?", if name == "fish" { "$status" } else { "$?" });
+
+        let Some(output) = run_in_shell(name, &temp_path, &script) else {
+            return;
+        };
+        let lines: Vec<&str> = output.lines().map(str::trim).collect();
+
+        assert_eq!(
+            lines,
+            ["code=3", &target.display().to_string(), "0"],
+            "{name} should keep the exit code, move to the target and remove the hand-off file"
+        );
+    }
+
+    #[rstest]
+    #[case("bash")]
+    #[case("zsh")]
+    #[case("fish")]
+    #[cfg(unix)]
+    fn function_stays_put_without_a_directive(#[case] name: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_path = temp.path().canonicalize().unwrap();
+
+        let Some(output) = run_in_shell(name, &temp_path, "gt '' 0\npwd") else {
+            return;
+        };
+
+        assert_eq!(output.trim(), temp_path.display().to_string());
     }
 }

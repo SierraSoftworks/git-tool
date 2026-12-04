@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::fmt::Display;
-use std::io::{Read, Write, stdin, stdout};
+use std::io::{Read, Write, stderr, stdin, stdout};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -10,7 +10,14 @@ mod output;
 
 pub trait ConsoleProvider {
     fn input(&self) -> Box<dyn Read>;
+
+    /// The stream which carries a command's results (standard output). Scripts
+    /// read this, so it must only ever carry the data a command was asked for.
     fn output(&self) -> Box<dyn Write + Send>;
+
+    /// The stream for hints, warnings and notices which are addressed to the
+    /// person at the terminal rather than to a script (standard error).
+    fn error(&self) -> Box<dyn Write + Send>;
 }
 
 pub fn default() -> Arc<dyn ConsoleProvider + Send + Sync> {
@@ -41,6 +48,10 @@ impl ConsoleProvider for DefaultConsoleProvider {
 
     fn output(&self) -> Box<dyn Write + Send> {
         Box::new(PipeSafeWriter::new(stdout()))
+    }
+
+    fn error(&self) -> Box<dyn Write + Send> {
+        Box::new(PipeSafeWriter::new(stderr()))
     }
 }
 
@@ -127,12 +138,17 @@ impl ConsoleProvider for NullConsoleProvider {
     fn output(&self) -> Box<dyn Write + Send> {
         Box::new(std::io::sink())
     }
+
+    fn error(&self) -> Box<dyn Write + Send> {
+        Box::new(std::io::sink())
+    }
 }
 
 #[cfg(test)]
 pub struct MockConsoleProvider {
     input: input::MockInputReader,
     output: output::MockOutput,
+    error: output::MockOutput,
 }
 
 #[cfg(test)]
@@ -144,6 +160,10 @@ impl ConsoleProvider for MockConsoleProvider {
     fn output(&self) -> Box<dyn Write + Send> {
         Box::new(self.output.clone())
     }
+
+    fn error(&self) -> Box<dyn Write + Send> {
+        Box::new(self.error.clone())
+    }
 }
 
 #[cfg(test)]
@@ -152,7 +172,16 @@ impl MockConsoleProvider {
         Self {
             input: input::MockInputReader::from(""),
             output: output::MockOutput::default(),
+            error: output::MockOutput::default(),
         }
+    }
+}
+
+#[cfg(test)]
+impl MockConsoleProvider {
+    /// Everything which has been written to the error stream so far.
+    pub fn errors(&self) -> String {
+        self.error.to_string()
     }
 }
 
@@ -162,6 +191,7 @@ impl From<&str> for MockConsoleProvider {
         Self {
             input: input::MockInputReader::from(data),
             output: output::MockOutput::default(),
+            error: output::MockOutput::default(),
         }
     }
 }
@@ -172,6 +202,7 @@ impl From<String> for MockConsoleProvider {
         Self {
             input: input::MockInputReader::from(data.as_str()),
             output: output::MockOutput::default(),
+            error: output::MockOutput::default(),
         }
     }
 }

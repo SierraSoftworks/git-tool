@@ -55,7 +55,14 @@ impl Resolver<(), Repo> for TrueResolver {
                 &["Please report this issue on GitHub so that we can work with you to investigate the cause and resolve it."],
             ))?;
 
-        self.repo_from_path(&cwd).wrap_user_err(
+        // From inside a linked worktree, the repository is the primary checkout
+        // which the worktree belongs to.
+        let checkout = match crate::git::WorkingTree::containing(&cwd) {
+            Some(tree) if tree.is_linked() => tree.primary,
+            _ => cwd.clone(),
+        };
+
+        self.repo_from_path(&checkout).wrap_user_err(
             format!(
                 "Current directory ('{}') is not a valid repository.",
                 cwd.display()
@@ -254,7 +261,13 @@ fn repo_from_svc_and_path(
         .map(|c| c.as_os_str().to_str().unwrap().to_string())
         .collect();
 
-    let true_path = std::path::PathBuf::from(&svc.name).join(path);
+    // A repository's path is always its root, even when it was found from one
+    // of the directories within it.
+    let true_path = name_parts
+        .iter()
+        .fold(std::path::PathBuf::from(&svc.name), |path, part| {
+            path.join(part)
+        });
 
     if name_parts.len() != name_length {
         Err(human_errors::user(
@@ -314,6 +327,20 @@ mod tests {
         let core = core();
         let repo: Repo = core.resolve("gh:sierrasoftworks/test1").unwrap();
         assert_eq!(repo.get_full_name(), "sierrasoftworks/test1");
+    }
+
+    #[test]
+    fn resolves_a_directory_within_a_repo_to_the_repo_root() {
+        let root = get_dev_dir()
+            .join("gh")
+            .join("sierrasoftworks")
+            .join("test1");
+
+        let temp = tempfile::tempdir_in(&root).unwrap();
+        let repo = resolver().repo_from_path(temp.path()).unwrap();
+
+        assert_eq!(repo.get_full_name(), "sierrasoftworks/test1");
+        assert_eq!(repo.get_path(), root);
     }
 
     #[test]
