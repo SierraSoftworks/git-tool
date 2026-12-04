@@ -48,6 +48,15 @@ impl Handoff {
         }
     }
 
+    /// Checks that the channel can be trusted: its file must live in a directory
+    /// which only the current user can reach.
+    pub fn verify(&self) -> Result<(), human_errors::Error> {
+        match self {
+            Handoff::File(file) => ensure_private(file.parent().unwrap_or_else(|| Path::new("."))),
+            Handoff::Absent => Ok(()),
+        }
+    }
+
     /// Asks the parent shell to change into `path`. Returns `false` when there
     /// is no channel through which to ask.
     pub fn change_directory(&self, path: &Path) -> Result<bool, human_errors::Error> {
@@ -63,7 +72,7 @@ impl Handoff {
             ));
         }
 
-        ensure_private(file.parent().unwrap_or_else(|| Path::new(".")))?;
+        self.verify()?;
 
         // `create_new` refuses to open anything which already exists (including a
         // symlink), so we only ever write to a file that we created ourselves.

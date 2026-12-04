@@ -114,8 +114,14 @@ Anything you add after the repository's name is run as a command within it inste
         parsed.launch(core, repo).await
     }
 
-    #[tracing::instrument(name = "gt complete -- gt new", skip(self, core, completer, _matches))]
-    async fn complete(&self, core: &Core, completer: &Completer, _matches: &ArgMatches) {
+    #[tracing::instrument(name = "gt complete -- gt new", skip(self, core, completer, matches))]
+    async fn complete(&self, core: &Core, completer: &Completer, matches: &ArgMatches) {
+        // Once the repository has been named, what follows is a command.
+        if matches.contains_id("args") {
+            completer.offer_apps(core);
+            return;
+        }
+
         completer.offer("--no-create-remote");
         completer.offer("--from");
 

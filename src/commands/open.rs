@@ -80,12 +80,19 @@ New applications can be configured either by making changes to your configuratio
 
     #[tracing::instrument(
         name = "gt complete -- gt complete",
-        skip(self, core, completer, _matches)
+        skip(self, core, completer, matches)
     )]
-    async fn complete(&self, core: &Core, completer: &Completer, _matches: &ArgMatches) {
+    async fn complete(&self, core: &Core, completer: &Completer, matches: &ArgMatches) {
+        // Once the repository has been named, what follows is a command.
+        if matches.contains_id("args") {
+            completer.offer_apps(core);
+            return;
+        }
+
         completer.offer_aliases(core);
         completer.offer("--create");
         completer.offer("--no-create-remote");
+        completer.offer("--");
         completer.offer_apps(core);
         completer.offer_repos(core);
     }

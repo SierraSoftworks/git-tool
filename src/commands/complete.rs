@@ -122,6 +122,10 @@ impl CompleteCommand {
         let complete_app = clap::Command::new("Git-Tool")
             .subcommands(inventory::iter::<Command>().map(|x| x.app()));
 
+        // As for a real command line, a `--` given to a launch command is marked
+        // so that it is not mistaken for the start of clap's own positionals.
+        let true_args = crate::completion::mark_separators(&complete_app, true_args);
+
         complete_app.try_get_matches_from(true_args).map_err(|err| {
             human_errors::wrap_user(
                 err.to_string(),

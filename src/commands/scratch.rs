@@ -46,9 +46,17 @@ KEY=VALUE tokens placed before the command set environment variables for it (for
 
     #[tracing::instrument(
         name = "gt complete -- gt scratch",
-        skip(self, core, completer, _matches)
+        skip(self, core, completer, matches)
     )]
-    async fn complete(&self, core: &Core, completer: &Completer, _matches: &ArgMatches) {
+    async fn complete(&self, core: &Core, completer: &Completer, matches: &ArgMatches) {
+        // Once the scratchpad has been named, what follows is a command.
+        if matches.contains_id("args") {
+            completer.offer_apps(core);
+            return;
+        }
+
+        completer.offer("--");
+
         let time = chrono::Local::now();
         completer.offer(time.format("%Yw%V").to_string());
 
