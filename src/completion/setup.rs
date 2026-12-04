@@ -1,5 +1,5 @@
 use std::env::args;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::engine::{Core, handoff};
 
@@ -24,6 +24,43 @@ impl ShellInit {
             session_id: core.analytics().session_id().to_string(),
             handoff_dir: handoff::prepare_directory(),
         }
+    }
+
+    /// The names Git-Tool is run by, each of which is offered completions:
+    /// `gt`, `git-tool` and whatever the binary itself is called (with and
+    /// without a Windows `.exe` extension).
+    fn commands(&self) -> Vec<String> {
+        let mut names = vec!["gt".to_string(), "git-tool".to_string()];
+
+        if let Some(binary) = Path::new(&self.app).file_name().and_then(|n| n.to_str()) {
+            let stem = match binary.len().checked_sub(4) {
+                Some(end)
+                    if binary.is_char_boundary(end)
+                        && binary[end..].eq_ignore_ascii_case(".exe") =>
+                {
+                    &binary[..end]
+                }
+                _ => binary,
+            };
+
+            for name in [stem, binary] {
+                if !name.is_empty() && !names.iter().any(|known| known == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+
+        names
+    }
+
+    /// The command names of [`Self::commands`], quoted for a shell and joined
+    /// by `separator`.
+    fn quoted_commands(&self, quote: fn(&str) -> String, separator: &str) -> String {
+        self.commands()
+            .iter()
+            .map(|name| quote(name))
+            .collect::<Vec<_>>()
+            .join(separator)
     }
 }
 
@@ -169,6 +206,24 @@ impl Shell for PowerShell {
         let quoted_app = powershell_quote(&init.app);
         let session_id = &init.session_id;
 
+        // PowerShell looks a native command's completer up by the name it was
+        // typed with, so each name is registered with and without `.exe`.
+        let mut commands = init.commands();
+        for name in init.commands() {
+            let executable = format!("{name}.exe");
+            if name != "gt"
+                && !name.to_ascii_lowercase().ends_with(".exe")
+                && !commands.contains(&executable)
+            {
+                commands.push(executable);
+            }
+        }
+        let commands = commands
+            .iter()
+            .map(|name| powershell_quote(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+
         // Aliases outrank functions in PowerShell, so an existing one has to go.
         let wrapper = match &init.handoff_dir {
             Some(dir) => format!(
@@ -212,7 +267,7 @@ function global:gt {{
 
         format!(
             r#"
-Register-ArgumentCompleter -CommandName gt, git-tool, git-tool.exe -ScriptBlock {{
+Register-ArgumentCompleter -CommandName {commands} -ScriptBlock {{
 param([string]$commandName, [string]$wordToComplete, [int]$cursorPosition)
 
 &"{app}" complete --position $cursorPosition "$wordToComplete" | ForEach-Object {{
@@ -257,6 +312,7 @@ fi
 
     fn long_init(&self, init: &ShellInit) -> String {
         let app = posix_quote(&init.app);
+        let commands = init.quoted_commands(posix_quote, " ");
         let session_id = &init.session_id;
         let wrapper = posix_wrapper(init);
 
@@ -274,7 +330,7 @@ _gittool_bash_autocomplete() {{
     COMPREPLY=( $(compgen -W "$completions" -- "$word") )
 }}
 
-complete -F _gittool_bash_autocomplete gt git-tool
+complete -F _gittool_bash_autocomplete {commands}
 
 export GITTOOL_SESSION_ID="{session_id}"
 {wrapper}"#
@@ -304,6 +360,7 @@ impl Shell for Zsh {
 
     fn long_init(&self, init: &ShellInit) -> String {
         let app = posix_quote(&init.app);
+        let commands = init.quoted_commands(posix_quote, " ");
         let session_id = &init.session_id;
         let wrapper = posix_wrapper(init);
 
@@ -315,7 +372,7 @@ _gittool_zsh_autocomplete() {{
     reply=( "${{(ps:\n:)completions}}" )
 }}
 
-compctl -U -K _gittool_zsh_autocomplete git-tool gt
+compctl -U -K _gittool_zsh_autocomplete {commands}
 
 export GITTOOL_SESSION_ID="{session_id}"
 {wrapper}"#
@@ -381,11 +438,25 @@ end
             ),
         };
 
+        // The command as it was typed (often a full path) is registered too,
+        // for fish versions which do not fall back to the binary's name.
+        let mut commands = init.commands();
+        if !commands.contains(&init.app) {
+            commands.push(init.app.clone());
+        }
+        let completions: String = commands
+            .iter()
+            .map(|name| {
+                format!(
+                    "complete -f -c {} -a \"({quoted_app} complete (commandline -cp))\"\n",
+                    fish_quote(name)
+                )
+            })
+            .collect();
+
         format!(
             r#"set -gx GITTOOL_SESSION_ID "{session_id}"
-complete -f -c {quoted_app} -a "({quoted_app} complete (commandline -cp))"
-complete -f -c gt -a "({quoted_app} complete (commandline -cp))"
-{wrapper}"#
+{completions}{wrapper}"#
         )
     }
 
@@ -450,6 +521,41 @@ mod tests {
                 !shell.install().to_lowercase().contains("alias"),
                 "an alias for gt would stand in front of the {} function",
                 shell.name()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::bare_name("git-tool", &["gt", "git-tool"])]
+    #[case::full_path("/usr/local/bin/git-tool", &["gt", "git-tool"])]
+    #[case::renamed("/opt/tools/gittool", &["gt", "git-tool", "gittool"])]
+    #[case::windows("git-tool.exe", &["gt", "git-tool", "git-tool.exe"])]
+    fn completions_cover_every_name_for_the_binary(
+        #[case] app: &str,
+        #[case] expected: &[&str],
+        #[values("powershell", "bash", "zsh", "fish")] name: &str,
+    ) {
+        let script = shell(name).long_init(&ShellInit {
+            app: app.into(),
+            session_id: "session".into(),
+            handoff_dir: None,
+        });
+
+        let registrations: Vec<&str> = script
+            .lines()
+            .filter(|line| {
+                ["complete -", "compctl ", "Register-ArgumentCompleter "]
+                    .iter()
+                    .any(|command| line.starts_with(command))
+            })
+            .collect();
+
+        for command in expected {
+            assert!(
+                registrations.iter().any(|line| line
+                    .split([' ', ','])
+                    .any(|word| word.trim_matches('\'') == *command)),
+                "{name} should offer completions for `{command}`, got: {registrations:?}"
             );
         }
     }
