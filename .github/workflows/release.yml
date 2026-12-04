@@ -32,7 +32,7 @@ jobs:
             secrets/data/repos/SierraSoftworks/git-tool/sentry token | SENTRY_AUTH_TOKEN;
 
       - name: Install Sentry CLI
-        run: npm install -g @sentry/cli
+        run: npm install -g @sentry/cli@3
 
       - name: Check out code
         uses: actions/checkout@v7
@@ -148,7 +148,7 @@ jobs:
             secrets/data/repos/SierraSoftworks/git-tool/sentry token | SENTRY_AUTH_TOKEN;
 
       - name: Install Sentry CLI
-        run: npm install -g @sentry/cli
+        run: npm install -g @sentry/cli@3
 
       - name: Check out code
         uses: actions/checkout@v7
@@ -254,7 +254,7 @@ jobs:
             secrets/data/repos/SierraSoftworks/git-tool/sentry token | SENTRY_AUTH_TOKEN;
 
       - name: Install Sentry CLI
-        run: npm install -g @sentry/cli
+        run: npm install -g @sentry/cli@3
 
       - name: Finalize Sentry Release
         run: |
