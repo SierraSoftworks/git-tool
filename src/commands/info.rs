@@ -19,10 +19,16 @@ impl CommandRunnable for InfoCommand {
             .version("1.0")
             .about("gets the details of a specific repository")
             .visible_alias("i")
-            .long_about("Gets the details of a specific repository, either the currently open one or one provided by its name or alias.")
+            .long_about("Gets the details of a specific repository, either the currently open one or one provided by its name or alias.
+
+Use `--path` to print only the repository's directory, which is the form to use in scripts (for example `cd \"$(git-tool info --path my/repo)\"`). It fails when you do not have the repository locally, and never clones it.")
             .arg(Arg::new("repo")
                     .help("The name of the repository to get information about.")
                     .index(1))
+            .arg(Arg::new("path")
+                    .long("path")
+                    .help("print only the path of the repository, failing if it does not exist locally.")
+                    .action(clap::ArgAction::SetTrue))
     }
 
     #[tracing::instrument(name = "gt info", err, skip(self, core, matches))]
@@ -32,6 +38,21 @@ impl CommandRunnable for InfoCommand {
             Some(name) => core.resolve(name.as_str())?,
             None => core.resolve(())?,
         };
+
+        if matches.get_flag("path") {
+            if !repo.exists() {
+                return Err(human_errors::user(
+                    format!(
+                        "The repository '{repo}' does not exist on this machine (it would be at '{}').",
+                        repo.path.display()
+                    ),
+                    &["Clone it first by running `gt open` with the repository's name."],
+                ));
+            }
+
+            writeln!(output, "{}", repo.path.display()).to_human_error()?;
+            return Ok(0);
+        }
 
         writeln!(output, "Name:      {}", repo.get_name()).to_human_error()?;
         writeln!(output, "Namespace: {}", &repo.namespace).to_human_error()?;
@@ -89,5 +110,45 @@ mod tests {
             })
             .build();
         cmd.assert_run_successful(&core, &args).await;
+    }
+
+    #[rstest::rstest]
+    #[case::exists(true)]
+    #[case::missing(false)]
+    #[tokio::test]
+    async fn path_prints_only_an_existing_repo(#[case] exists: bool) {
+        let cmd = InfoCommand {};
+        let args = cmd.app().get_matches_from(vec!["info", "--path", "repo"]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = if exists {
+            temp.path().to_path_buf()
+        } else {
+            temp.path().join("missing")
+        };
+
+        let console = Arc::new(MockConsoleProvider::new());
+        let core = Core::builder()
+            .with_config(Config::from_str("directory: /dev").unwrap())
+            .with_console(console.clone())
+            .with_mock_resolver(|mock| {
+                let path = path.clone();
+                mock.expect_get_best_repo()
+                    .returning(move |_| Ok(Repo::new("gh:sierrasoftworks/git-tool", path.clone())));
+            })
+            .build();
+
+        let result = cmd.run(&core, &args).await;
+
+        assert_eq!(result.is_ok(), exists);
+        assert_eq!(
+            console.to_string().trim(),
+            if exists {
+                path.display().to_string()
+            } else {
+                String::new()
+            },
+            "only the path of an existing repository should be printed"
+        );
     }
 }

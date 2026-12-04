@@ -27,6 +27,7 @@ mod open;
 mod prune;
 mod remove;
 mod rename;
+mod root;
 mod scratch;
 mod services;
 mod setup;
