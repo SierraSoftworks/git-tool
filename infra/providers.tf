@@ -4,7 +4,7 @@ terraform {
   required_providers {
     honeycombio = {
       source  = "honeycombio/honeycombio"
-      version = "~> 0.57.0"
+      version = "~> 0.58.0"
     }
 
     cloudflare = {
