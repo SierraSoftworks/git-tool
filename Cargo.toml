@@ -17,7 +17,7 @@ futures = "0.3"
 gotmpl = { version = "0.6.1", features = ["serde"] }
 human-errors = { version = "0.2.4", features = ["pretty", "force_backtraces"] }
 inventory = "0.3.24"
-itertools = "0.15"
+itertools = "0.16"
 keyring = { version = "3.6.3", optional = true, features = [
     "apple-native",
     "windows-native",
