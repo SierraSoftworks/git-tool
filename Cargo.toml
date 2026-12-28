@@ -26,7 +26,7 @@ keyring = { version = "3.6.3", optional = true, features = [
 lazy_static = "1.5"
 nix = { version = "0.32.0", features = ["process", "signal", "user"] }
 percent-encoding = "2.3"
-rpassword = { version = "7.5", optional = true }
+rpassword = { version = "8.0", optional = true }
 reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "json",
