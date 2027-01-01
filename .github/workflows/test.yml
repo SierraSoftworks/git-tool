@@ -117,7 +117,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUSTFLAGS: "-C instrument_coverage"
-          LLVM_PROFILE_FILE: default.profraw
+          # Each test binary needs its own profile file, otherwise the last one to exit
+          # overwrites the coverage recorded by those before it.
+          LLVM_PROFILE_FILE: default-%p-%m.profraw
 
       - name: install rustfilt
         if: matrix.coverage || false
@@ -126,20 +128,23 @@ jobs:
       - name: prepare coverage output
         if: matrix.coverage || false
         shell: pwsh
+        env:
+          # Must match the flags used by "cargo test", otherwise cargo rebuilds the test binaries.
+          RUSTFLAGS: "-C instrument_coverage"
         run: |
           Write-Host "Merging raw profile output files"
-          &"$(rustc --print target-libdir)/../bin/llvm-profdata" merge -sparse default.profraw -o default.profdata
+          &"$(rustc --print target-libdir)/../bin/llvm-profdata" merge -sparse default-*.profraw -o default.profdata
 
-          # Rust 1.100 moved test binaries out of target/<triple>/debug/deps and into
-          # target/<triple>/debug/build/<pkg>/<hash>/, so search the whole profile directory.
-          $latest_asset = Get-ChildItem -Path ./target/${{ matrix.target }}/debug -Recurse -Filter "git_tool-*" -File `
-          | Where-Object { $_.Name.EndsWith(".exe") -or (-not $_.Name.Contains(".")) } `
-          | Sort-Object -Top 1 -Property LastWriteTime
+          # Ask cargo which test binaries it ran, rather than guessing based on their path or age.
+          $objects = cargo test --no-run --message-format=json --target ${{ matrix.target }} ${{ matrix.flags }} `
+          | ConvertFrom-Json `
+          | Where-Object { $_.profile.test -and $_.executable } `
+          | ForEach-Object { "-object=$($_.executable)" }
 
-          Write-Host "Latest Asset: $latest_asset"
+          Write-Host "Test Binaries: $objects"
 
           Write-Host "Exporting LCOV coverage report"
-          &"$(rustc --print target-libdir)/../bin/llvm-cov" export -instr-profile default.profdata $latest_asset `
+          &"$(rustc --print target-libdir)/../bin/llvm-cov" export -instr-profile default.profdata $objects `
               -Xdemangler=rustfilt `
               -ignore-filename-regex='.cargo|rustc' `
               -compilation-dir=src `
