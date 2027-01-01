@@ -143,10 +143,43 @@ pub fn validate_repo_path_exists(repo: &Path) -> Result<(), human_errors::Error>
     }
 }
 
+/// The longest branch name component (the text between `/` separators) git can
+/// store: file names are limited to 255 units on all of our supported platforms,
+/// and git needs room for the `.lock` suffix it adds when updating a ref.
+const MAX_BRANCH_COMPONENT_LENGTH: usize = 255 - ".lock".len();
+
+/// Checks that git will be able to store a ref for a branch we're about to create.
+///
+/// In a repository without any commits, git points `HEAD` at a new branch without
+/// creating its ref. It therefore accepts names which are too long to be stored,
+/// leaving behind a repository in which it can neither commit nor switch branches.
+pub fn validate_new_branch_name(name: &str) -> Result<(), human_errors::Error> {
+    // Linux limits file names by their UTF-8 length, Windows and macOS do not.
+    let length = |component: &str| {
+        if cfg!(any(windows, target_os = "macos")) {
+            component.encode_utf16().count()
+        } else {
+            component.len()
+        }
+    };
+
+    if name
+        .split('/')
+        .any(|component| length(component) > MAX_BRANCH_COMPONENT_LENGTH)
+    {
+        Err(human_errors::user(
+            "The branch name you provided is too long for git to store.",
+            &["Please use a shorter branch name and try again."],
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::git_init;
+    use crate::git::{git_branches, git_checkout, git_init, git_switch};
     use tempfile::tempdir;
 
     #[test]
@@ -250,6 +283,38 @@ mod tests {
             rendered.contains("<redacted>"),
             "the error should reference the redaction placeholder: {rendered}"
         );
+    }
+
+    #[test]
+    fn validate_new_branch_name_limits_component_length() {
+        let longest = "a".repeat(MAX_BRANCH_COMPONENT_LENGTH);
+
+        for name in ["main", &longest, &format!("{longest}/{longest}")] {
+            assert!(validate_new_branch_name(name).is_ok(), "{name} is storable");
+        }
+
+        for name in [format!("{longest}a"), format!("feature/{longest}a/x")] {
+            let err = validate_new_branch_name(&name).expect_err("the name is too long");
+            assert!(err.is(human_errors::Kind::User));
+        }
+    }
+
+    #[tokio::test]
+    async fn overlong_branch_names_leave_an_empty_repo_usable() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        git_init(&repo).await.unwrap();
+
+        let name = "a".repeat(300);
+        assert!(git_checkout(&repo, &name).await.is_err());
+        assert!(git_switch(&repo, &name, true).await.is_err());
+
+        git_branches(&repo)
+            .await
+            .expect("the repository should remain queryable");
+        git_checkout(&repo, "main")
+            .await
+            .expect("the repository should still be able to change branches");
     }
 
     #[tokio::test]
